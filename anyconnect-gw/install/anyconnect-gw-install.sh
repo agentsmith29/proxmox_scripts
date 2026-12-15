@@ -1,0 +1,2501 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 community-scripts style deployment
+# License: MIT
+# Description: Guest installer for Cisco AnyConnect VPN Gateway LXC (anyconnect-gw)
+
+set -euo pipefail
+
+export LC_ALL=C.UTF-8
+export LANG=C.UTF-8
+
+EGRESS_MODE="${EGRESS_MODE:-wireguard}"
+VLAN_TAG="${VLAN_TAG:-}"
+CT_IP="${CT_IP:-}"
+CT_CIDR="${CT_CIDR:-}"
+CT_GATEWAY="${CT_GATEWAY:-}"
+CT_HOSTNAME="${CT_HOSTNAME:-$(hostname)}"
+CT_PROVISIONER="${CT_PROVISIONER:-0}"
+UPDATE_APP_ONLY="${UPDATE_APP_ONLY:-0}"
+
+CONFIG_DIR="/etc/anyconnect-gw"
+RUNTIME_DIR="/run/anyconnect-gw"
+APP_DIR="/opt/anyconnect-gw"
+
+GN="\033[1;92m"
+BL="\033[36m"
+YW="\033[33m"
+RD="\033[01;31m"
+CL="\033[m"
+
+msg_info() { printf " %bℹ%b %s\n" "${BL}" "${CL}" "$1"; }
+msg_ok()   { printf " %b✓%b %s\n" "${GN}" "${CL}" "$1"; }
+msg_warn() { printf " %b⚠%b %s\n" "${YW}" "${CL}" "$1" >&2; }
+msg_err()  { printf " %b✗%b %s\n" "${RD}" "${CL}" "$1" >&2; }
+die()      { msg_err "$1"; exit 1; }
+
+detect_network_defaults() {
+  if [[ -f "${CONFIG_DIR}/mode.env" ]] && [[ "${UPDATE_APP_ONLY}" == "1" ]]; then
+    # shellcheck disable=SC1091
+    source "${CONFIG_DIR}/mode.env"
+  fi
+
+  if [[ -z "${CT_CIDR}" ]]; then
+    CT_CIDR="$(ip -4 -o addr show dev eth0 scope global 2>/dev/null | awk '{print $4}' | head -n 1 || true)"
+  fi
+  if [[ -z "${CT_IP}" ]] && [[ -n "${CT_CIDR}" ]]; then
+    CT_IP="${CT_CIDR%%/*}"
+  fi
+  if [[ -z "${CT_GATEWAY}" ]]; then
+    CT_GATEWAY="$(ip -4 route show default dev eth0 2>/dev/null | awk '{print $3}' | head -n 1 || true)"
+  fi
+
+  [[ -n "${CT_IP}" ]] || die "Unable to determine eth0 IPv4 address."
+  if [[ "${EGRESS_MODE}" == "wireguard" ]]; then
+    CLIENT_IF="wg0"
+    CLIENT_IP="10.66.66.1"
+  elif [[ "${EGRESS_MODE}" == "vlan" ]]; then
+    if ! [[ "${VLAN_TAG}" =~ ^[0-9]+$ ]] || ! (( 10#${VLAN_TAG} >= 1 && 10#${VLAN_TAG} <= 254 )); then
+      die "VLAN_TAG must be an integer between 1 and 254 in vlan mode."
+    fi
+    CLIENT_IF="eth1"
+    CLIENT_IP="10.0.${VLAN_TAG}.1"
+  else
+    die "Unsupported EGRESS_MODE: '${EGRESS_MODE}' (expected wireguard or vlan)."
+  fi
+}
+
+configure_sysctl() {
+  msg_info "Enabling IPv4 forwarding via /etc/sysctl.d/99-anyconnect-gw.conf..."
+  cat <<'EOF' >/etc/sysctl.d/99-anyconnect-gw.conf
+# Cisco AnyConnect VPN Gateway (anyconnect-gw)
+net.ipv4.ip_forward = 1
+EOF
+  sysctl -q -p /etc/sysctl.d/99-anyconnect-gw.conf
+  msg_ok "IPv4 forwarding enabled."
+}
+
+install_packages() {
+  msg_info "Installing required packages..."
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get upgrade -y -qq
+
+  local -a pkgs=(
+    openconnect
+    vpnc-scripts
+    nftables
+    dnsmasq
+    python3
+    python3-venv
+    openssl
+    curl
+    iproute2
+    iputils-ping
+    procps
+    ca-certificates
+    libzbar0
+  )
+  if [[ "${EGRESS_MODE}" == "wireguard" ]]; then
+    pkgs+=(wireguard-tools)
+  fi
+
+  apt-get install -y -qq --no-install-recommends "${pkgs[@]}"
+  msg_ok "Required packages installed."
+}
+
+prepare_directories() {
+  msg_info "Creating configuration, runtime, and application directories..."
+  install -d -m 0700 -o root -g root "${CONFIG_DIR}"
+  install -d -m 0700 -o root -g root "${RUNTIME_DIR}"
+  install -d -m 0755 -o root -g root "${APP_DIR}" "${APP_DIR}/templates"
+
+  cat <<'EOF' >/etc/tmpfiles.d/anyconnect-gw.conf
+d /run/anyconnect-gw 0700 root root -
+f /run/anyconnect-gw-dns.conf 0644 root root -
+EOF
+  systemd-tmpfiles --create /etc/tmpfiles.d/anyconnect-gw.conf
+
+  if [[ "${UPDATE_APP_ONLY}" != "1" ]]; then
+    (
+      umask 077
+      cat <<EOF >"${CONFIG_DIR}/mode.env"
+EGRESS_MODE="${EGRESS_MODE}"
+CLIENT_IF="${CLIENT_IF}"
+CLIENT_IP="${CLIENT_IP}"
+VLAN_TAG="${VLAN_TAG}"
+CT_IP="${CT_IP}"
+CT_CIDR="${CT_CIDR}"
+CT_GATEWAY="${CT_GATEWAY}"
+CT_HOSTNAME="${CT_HOSTNAME}"
+EOF
+    )
+    chmod 0600 "${CONFIG_DIR}/mode.env"
+  fi
+  msg_ok "Directories and tmpfiles configured."
+}
+
+generate_crypto_and_tls() {
+  if [[ ! -f "${CONFIG_DIR}/master.key" ]]; then
+    msg_info "Generating AES-256-GCM encryption key..."
+    (
+      umask 077
+      openssl rand -base64 32 >"${CONFIG_DIR}/master.key"
+    )
+    chmod 0600 "${CONFIG_DIR}/master.key"
+    msg_ok "Generated ${CONFIG_DIR}/master.key (0600)."
+  fi
+
+  if [[ ! -f "${CONFIG_DIR}/tls.crt" || ! -f "${CONFIG_DIR}/tls.key" ]]; then
+    msg_info "Generating self-signed TLS certificate for ${CT_IP}..."
+    (
+      umask 077
+      openssl req -x509 -newkey rsa:2048 \
+        -nodes -days 397 \
+        -keyout "${CONFIG_DIR}/tls.key" \
+        -out "${CONFIG_DIR}/tls.crt" \
+        -subj "/CN=${CT_HOSTNAME}" \
+        -addext "basicConstraints=critical,CA:FALSE" \
+        -addext "keyUsage=critical,digitalSignature,keyEncipherment" \
+        -addext "extendedKeyUsage=serverAuth" \
+        -addext "subjectAltName=IP:${CT_IP},DNS:${CT_HOSTNAME},DNS:localhost" \
+        >/dev/null 2>&1
+    )
+    chmod 0600 "${CONFIG_DIR}/tls.key"
+    chmod 0644 "${CONFIG_DIR}/tls.crt"
+    msg_ok "Generated self-signed TLS certificate (RSA 2048, 397-day serverAuth leaf)."
+  fi
+}
+
+setup_python_venv() {
+  msg_info "Setting up Python virtual environment in ${APP_DIR}/venv..."
+  if [[ ! -x "${APP_DIR}/venv/bin/python3" ]]; then
+    python3 -m venv "${APP_DIR}/venv"
+  fi
+
+  cat <<'EOF' >"${APP_DIR}/requirements.txt"
+fastapi
+uvicorn
+jinja2
+python-multipart
+cryptography
+argon2-cffi
+pillow
+pyzbar
+EOF
+
+  "${APP_DIR}/venv/bin/pip" install --quiet --upgrade --no-cache-dir pip
+  "${APP_DIR}/venv/bin/pip" install --quiet --no-cache-dir -r "${APP_DIR}/requirements.txt"
+  msg_ok "Python virtual environment ready."
+}
+
+initialize_admin_password() {
+  if [[ -f "${CONFIG_DIR}/admin.json" ]]; then
+    return 0
+  fi
+
+  msg_info "Generating random initial admin password (Argon2id hash)..."
+  "${APP_DIR}/venv/bin/python3" - <<'PYEOF'
+import json
+import os
+import secrets
+import string
+from argon2 import PasswordHasher
+
+alphabet = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*-_"
+password = "".join(secrets.choice(alphabet) for _ in range(20))
+ph = PasswordHasher()
+pw_hash = ph.hash(password)
+
+admin_path = "/etc/anyconnect-gw/admin.json"
+fd = os.open(admin_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    json.dump({"username": "admin", "password_hash": pw_hash}, fh, indent=2)
+
+handoff_path = "/run/anyconnect-gw/.initial-password"
+fd2 = os.open(handoff_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd2, "w", encoding="utf-8") as fh2:
+    fh2.write(password)
+PYEOF
+  msg_ok "Initialized admin credentials."
+}
+
+configure_wireguard_mode() {
+  msg_info "Configuring WireGuard bridge mode (wg0 -> 10.66.66.1/24)..."
+  install -d -m 0700 -o root -g root /etc/wireguard
+
+  if [[ ! -f /etc/wireguard/wg0.conf ]]; then
+    (
+      umask 077
+      local server_priv server_pub client_priv client_pub
+      server_priv="$(wg genkey)"
+      server_pub="$(printf '%s' "${server_priv}" | wg pubkey)"
+      client_priv="$(wg genkey)"
+      client_pub="$(printf '%s' "${client_priv}" | wg pubkey)"
+
+      cat <<EOF >/etc/wireguard/wg0.conf
+[Interface]
+Address = 10.66.66.1/24
+ListenPort = 51820
+MTU = 1280
+PrivateKey = ${server_priv}
+
+[Peer]
+# UDM Pro WireGuard Client
+PublicKey = ${client_pub}
+AllowedIPs = 10.66.66.2/32
+EOF
+      chmod 0600 /etc/wireguard/wg0.conf
+
+      cat <<EOF >"${CONFIG_DIR}/udm-wireguard.conf"
+[Interface]
+PrivateKey = ${client_priv}
+Address = 10.66.66.2/32
+DNS = 10.66.66.1
+MTU = 1280
+
+[Peer]
+PublicKey = ${server_pub}
+Endpoint = ${CT_IP}:51820
+AllowedIPs = 0.0.0.0/0
+PersistentKeepalive = 25
+EOF
+      chmod 0600 "${CONFIG_DIR}/udm-wireguard.conf"
+    )
+    msg_ok "Generated WireGuard keys, /etc/wireguard/wg0.conf, and udm-wireguard.conf."
+  else
+    msg_ok "Preserving existing /etc/wireguard/wg0.conf."
+  fi
+
+  cat <<'EOF' >/etc/dnsmasq.d/anyconnect-gw.conf
+# AnyConnect-GW dnsmasq configuration (WireGuard bridge mode)
+interface=wg0
+except-interface=lo
+listen-address=10.66.66.1
+bind-dynamic
+no-dhcp-interface=wg0
+resolv-file=/run/anyconnect-gw-dns.conf
+cache-size=1000
+domain-needed
+EOF
+
+  install -d -m 0755 /etc/systemd/system/dnsmasq.service.d
+  cat <<'EOF' >/etc/systemd/system/dnsmasq.service.d/anyconnect-gw.conf
+[Unit]
+After=nftables.service
+EOF
+
+  dnsmasq --test >/dev/null
+  msg_ok "Configured dnsmasq on wg0 (10.66.66.1)."
+}
+
+configure_vlan_mode() {
+  msg_info "Configuring VLAN gateway mode (eth1 -> 10.0.${VLAN_TAG}.1/24)..."
+
+  if ! ip -4 -o addr show dev eth1 2>/dev/null | grep -q "10\.0\.${VLAN_TAG}\.1/24"; then
+    if [[ -f /etc/network/interfaces ]] && ! grep -q "iface eth1" /etc/network/interfaces; then
+      cat <<EOF >>/etc/network/interfaces
+
+auto eth1
+iface eth1 inet static
+    address 10.0.${VLAN_TAG}.1/24
+EOF
+    fi
+    ip link set dev eth1 up || true
+    ip addr replace "10.0.${VLAN_TAG}.1/24" dev eth1 || true
+  fi
+
+  cat <<EOF >/etc/dnsmasq.d/anyconnect-gw.conf
+# AnyConnect-GW dnsmasq configuration (VLAN gateway mode)
+interface=eth1
+except-interface=lo
+listen-address=10.0.${VLAN_TAG}.1
+bind-dynamic
+dhcp-range=10.0.${VLAN_TAG}.100,10.0.${VLAN_TAG}.200,255.255.255.0,12h
+dhcp-option=option:router,10.0.${VLAN_TAG}.1
+dhcp-option=option:dns-server,10.0.${VLAN_TAG}.1
+resolv-file=/run/anyconnect-gw-dns.conf
+cache-size=1000
+domain-needed
+EOF
+
+  install -d -m 0755 /etc/systemd/system/dnsmasq.service.d
+  cat <<'EOF' >/etc/systemd/system/dnsmasq.service.d/anyconnect-gw.conf
+[Unit]
+After=nftables.service
+EOF
+
+  dnsmasq --test >/dev/null
+  msg_ok "Configured eth1 (10.0.${VLAN_TAG}.1/24) and dnsmasq DHCP/DNS."
+}
+
+configure_nftables() {
+  msg_info "Writing strict nftables kill switch to /etc/nftables.conf..."
+  local wg_rule=""
+  local dhcp_rule=""
+  if [[ "${EGRESS_MODE}" == "wireguard" ]]; then
+    wg_rule='        iifname "eth0" udp dport 51820 accept'
+  else
+    dhcp_rule='        iifname "eth1" udp dport 67 accept'
+  fi
+
+  cat <<EOF >/etc/nftables.conf
+#!/usr/sbin/nft -f
+# Cisco AnyConnect VPN Gateway (anyconnect-gw) strict kill switch
+# Mode: ${EGRESS_MODE} | Client Interface: ${CLIENT_IF}
+
+flush ruleset
+
+table inet filter {
+    chain input {
+        type filter hook input priority filter; policy drop;
+
+        iifname "lo" accept
+        ct state established,related accept
+        ct state invalid drop
+
+        # Diagnostics (ICMP) on management and client interfaces
+        iifname "eth0" ip protocol icmp icmp type { echo-request, destination-unreachable, time-exceeded } accept
+        iifname "${CLIENT_IF}" ip protocol icmp icmp type { echo-request, destination-unreachable, time-exceeded } accept
+
+        # Management HTTPS Web UI strictly on eth0
+        iifname "eth0" tcp dport 8443 counter accept
+${wg_rule}
+
+        # DNS strictly from client interface (${CLIENT_IF})
+        iifname "${CLIENT_IF}" udp dport 53 accept
+        iifname "${CLIENT_IF}" tcp dport 53 accept
+${dhcp_rule}
+    }
+
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+
+        ct state invalid drop
+
+        # TCP MSS clamping to prevent MTU blackholes over nested tunnels
+        oifname "tun0" tcp flags syn / syn,rst tcp option maxseg size set rt mtu
+        iifname "tun0" tcp flags syn / syn,rst tcp option maxseg size set rt mtu
+        oifname "${CLIENT_IF}" tcp flags syn / syn,rst tcp option maxseg size set rt mtu
+        iifname "${CLIENT_IF}" tcp flags syn / syn,rst tcp option maxseg size set rt mtu
+
+        # Strict kill switch: permit forwarding ONLY between ${CLIENT_IF} and tun0
+        iifname "${CLIENT_IF}" oifname "tun0" counter accept
+        iifname "tun0" oifname "${CLIENT_IF}" ct state established,related counter accept
+
+        # Explicit drop for any client -> eth0 leak attempt (audited via counter)
+        iifname "${CLIENT_IF}" oifname "eth0" counter drop
+    }
+
+    chain output {
+        type filter hook output priority filter; policy accept;
+    }
+}
+
+table ip nat {
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "tun0" masquerade
+    }
+}
+EOF
+
+  chmod 0644 /etc/nftables.conf
+  nft -c -f /etc/nftables.conf
+  msg_ok "Validated /etc/nftables.conf."
+}
+
+write_helper_scripts() {
+  msg_info "Installing VPN routing, vpnc-script wrapper, and cleanup helpers..."
+
+  cat <<'EOF' >"${APP_DIR}/mgmt-route.sh"
+#!/usr/bin/env bash
+# Ensures replies from eth0's IP (Web UI 8443 + WireGuard outer UDP 51820) always
+# route via eth0 even when OpenConnect installs a full-tunnel default route on tun0.
+set -euo pipefail
+
+CT_IP="$(ip -4 -o addr show dev eth0 scope global 2>/dev/null | awk '{print $4}' | head -n 1 | cut -d/ -f1)"
+CT_GW=""
+if [[ -f /etc/anyconnect-gw/mode.env ]]; then
+  # shellcheck disable=SC1091
+  source /etc/anyconnect-gw/mode.env
+  CT_GW="${CT_GATEWAY:-}"
+fi
+if [[ -z "${CT_GW}" ]]; then
+  CT_GW="$(ip -4 route show default dev eth0 2>/dev/null | awk '{print $3}' | head -n 1 || true)"
+fi
+
+[[ -n "${CT_IP}" && -n "${CT_GW}" ]] || exit 0
+
+ETH0_SUBNET="$(ip -4 route show dev eth0 proto kernel scope link 2>/dev/null | awk '{print $1}' | head -n 1 || true)"
+if [[ -n "${ETH0_SUBNET}" ]]; then
+  ip route replace "${ETH0_SUBNET}" dev eth0 src "${CT_IP}" table 100
+fi
+ip route replace default via "${CT_GW}" dev eth0 table 100
+
+if ! ip rule show | grep -qE "from ${CT_IP} lookup 100"; then
+  ip rule add from "${CT_IP}/32" table 100 priority 100
+fi
+EOF
+  chmod 0755 "${APP_DIR}/mgmt-route.sh"
+
+  cat <<'EOF' >"${APP_DIR}/vpnc-script-wrapper.sh"
+#!/usr/bin/env bash
+# Wrapper around /usr/share/vpnc-scripts/vpnc-script:
+# 1. Keeps container /etc/resolv.conf untouched so OpenConnect can always resolve the
+#    VPN server hostname on reconnect (even after SIGKILL).
+# 2. Feeds corporate DNS servers exclusively to dnsmasq via /run/anyconnect-gw-dns.conf.
+set -euo pipefail
+
+DNS_FILE="/run/anyconnect-gw-dns.conf"
+CONNECTED_AT_FILE="/run/anyconnect-gw/connected-at"
+SAVED_DNS="${INTERNAL_IP4_DNS:-}"
+
+# Prevent vpnc-script from overwriting container /etc/resolv.conf
+unset INTERNAL_IP4_DNS
+unset INTERNAL_IP6_DNS
+
+if [[ -x /usr/share/vpnc-scripts/vpnc-script ]]; then
+  /usr/share/vpnc-scripts/vpnc-script
+elif [[ -x /etc/vpnc/vpnc-script ]]; then
+  /etc/vpnc/vpnc-script
+fi
+
+reload_dnsmasq() {
+  systemctl kill -s HUP dnsmasq.service 2>/dev/null || true
+}
+
+case "${reason:-}" in
+  connect|reconnect)
+    tmp_dns="$(mktemp /run/anyconnect-gw-dns.XXXXXX)"
+    chmod 0644 "${tmp_dns}"
+    if [[ -n "${SAVED_DNS}" ]]; then
+      for ns in ${SAVED_DNS}; do
+        if [[ "${ns}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          printf "nameserver %s\n" "${ns}" >>"${tmp_dns}"
+        fi
+      done
+    fi
+    mv -f "${tmp_dns}" "${DNS_FILE}"
+    reload_dnsmasq
+    date +%s >"${CONNECTED_AT_FILE}"
+    chmod 0600 "${CONNECTED_AT_FILE}"
+    /opt/anyconnect-gw/mgmt-route.sh || true
+    ;;
+  disconnect)
+    : >"${DNS_FILE}"
+    chmod 0644 "${DNS_FILE}"
+    reload_dnsmasq
+    rm -f "${CONNECTED_AT_FILE}"
+    ;;
+esac
+EOF
+  chmod 0755 "${APP_DIR}/vpnc-script-wrapper.sh"
+
+  cat <<'EOF' >"${APP_DIR}/vpn-cleanup.sh"
+#!/usr/bin/env bash
+# Executed on anyconnect-vpn.service ExecStopPost (including crashes/SIGKILL):
+# 1. Immediately clear corporate DNS so dnsmasq refuses queries while tunnel is down.
+# 2. Restore eth0 default route if tun0 vanished without vpnc-script disconnect running
+#    (nftables still drops all client -> eth0 forwarding, so zero leak occurs).
+set -euo pipefail
+
+: >/run/anyconnect-gw-dns.conf
+chmod 0644 /run/anyconnect-gw-dns.conf
+rm -f /run/anyconnect-gw/connected-at
+systemctl kill -s HUP dnsmasq.service 2>/dev/null || true
+
+if ! ip link show dev tun0 >/dev/null 2>&1; then
+  rm -rf /var/run/vpnc/defaultroute 2>/dev/null || true
+  if [[ -f /etc/anyconnect-gw/mode.env ]]; then
+    # shellcheck disable=SC1091
+    source /etc/anyconnect-gw/mode.env
+  fi
+  if [[ -n "${CT_GATEWAY:-}" ]] && ! ip -4 route show default | grep -q "^default "; then
+    ip -4 route replace default via "${CT_GATEWAY}" dev eth0 onlink || true
+  fi
+fi
+EOF
+  chmod 0755 "${APP_DIR}/vpn-cleanup.sh"
+
+  msg_ok "Installed VPN helper scripts."
+}
+
+write_python_application() {
+  msg_info "Installing Python VPN runner, watchdog, and HTTPS Web UI under ${APP_DIR}/..."
+
+  cat <<'PYEOF' >"${APP_DIR}/crypto_store.py"
+"""Encrypted configuration store, Argon2 password verification, and log scrubbing."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import io
+import json
+import os
+import re
+import struct
+import subprocess
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from PIL import Image, ImageOps
+from pyzbar.pyzbar import ZBarSymbol, decode as zbar_decode
+
+CONFIG_DIR = Path("/etc/anyconnect-gw")
+RUNTIME_DIR = Path("/run/anyconnect-gw")
+MASTER_KEY_PATH = CONFIG_DIR / "master.key"
+CONFIG_ENC_PATH = CONFIG_DIR / "config.enc"
+ADMIN_JSON_PATH = CONFIG_DIR / "admin.json"
+MODE_ENV_PATH = CONFIG_DIR / "mode.env"
+UDM_WG_CONF_PATH = CONFIG_DIR / "udm-wireguard.conf"
+DNS_UPSTREAM_PATH = Path("/run/anyconnect-gw-dns.conf")
+
+_PH = PasswordHasher()
+
+_SCRUB_PATTERNS = [
+    (re.compile(r"(?i)(webvpnc?|SVPNCOOKIE|DSID|session_token|cookie)\s*[:=]\s*[^\s;\"']+"), r"\1=[REDACTED]"),
+    (re.compile(r"(?i)(Cookie|X-Aggregate-Auth|X-CSTP-Master-Secret|Authorization)\s*:\s*[^\r\n]+"), r"\1: [REDACTED]"),
+    (re.compile(r"(?i)(password|passwd|passcode|totp_secret|token-secret|token_secret|secret)\s*[:=]\s*\S+"), r"\1=[REDACTED]"),
+    (re.compile(r"(?i)base32:[A-Z2-7=]+"), "base32:[REDACTED]"),
+    (re.compile(r"(?i)(Master Secret|CSTP|DTLS)[^\r\n]{0,30}(secret|key)\s*[:=]\s*[0-9a-fA-F:+/=]+"), r"\1 \2=[REDACTED]"),
+]
+
+
+def _load_master_key() -> bytes:
+    raw = MASTER_KEY_PATH.read_text(encoding="utf-8").strip()
+    key = base64.b64decode(raw)
+    if len(key) != 32:
+        raise ValueError("Invalid master key length; expected 32 bytes for AES-256-GCM.")
+    return key
+
+
+def _atomic_write_secret(path: Path, content: str) -> None:
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def encrypt_config(config: dict[str, Any]) -> None:
+    """Encrypt configuration dictionary using AES-256-GCM and save atomically."""
+    key = _load_master_key()
+    nonce = os.urandom(12)
+    plaintext = json.dumps(config, separators=(",", ":")).encode("utf-8")
+    ciphertext = AESGCM(key).encrypt(nonce, plaintext, b"anyconnect-gw:v1")
+    envelope = {
+        "v": 1,
+        "alg": "AES-256-GCM",
+        "nonce": base64.b64encode(nonce).decode("ascii"),
+        "ct": base64.b64encode(ciphertext).decode("ascii"),
+    }
+    _atomic_write_secret(CONFIG_ENC_PATH, json.dumps(envelope, indent=2))
+
+
+def decrypt_config() -> dict[str, Any] | None:
+    """Decrypt stored VPN configuration, or return None if not configured yet."""
+    if not CONFIG_ENC_PATH.exists():
+        return None
+    key = _load_master_key()
+    envelope = json.loads(CONFIG_ENC_PATH.read_text(encoding="utf-8"))
+    if envelope.get("v") != 1 or envelope.get("alg") != "AES-256-GCM":
+        raise ValueError("Unsupported encrypted config format.")
+    nonce = base64.b64decode(envelope["nonce"])
+    ciphertext = base64.b64decode(envelope["ct"])
+    plaintext = AESGCM(key).decrypt(nonce, ciphertext, b"anyconnect-gw:v1")
+    return json.loads(plaintext.decode("utf-8"))
+
+
+def verify_admin_password(password: str) -> bool:
+    """Verify plaintext admin password against stored Argon2id hash."""
+    if not ADMIN_JSON_PATH.exists() or not password:
+        return False
+    data = json.loads(ADMIN_JSON_PATH.read_text(encoding="utf-8"))
+    pw_hash = data.get("password_hash", "")
+    if not pw_hash:
+        return False
+    try:
+        return _PH.verify(pw_hash, password)
+    except VerifyMismatchError:
+        return False
+    except Exception:
+        return False
+
+
+def set_admin_password(new_password: str) -> None:
+    """Hash and atomically persist a new admin password."""
+    pw_hash = _PH.hash(new_password)
+    payload = json.dumps({"username": "admin", "password_hash": pw_hash}, indent=2)
+    _atomic_write_secret(ADMIN_JSON_PATH, payload)
+
+
+def normalize_base32_totp(secret: str) -> str:
+    """Normalize and validate a Base32 TOTP secret (stripping whitespace/hyphens)."""
+    cleaned = re.sub(r"[\s-]+", "", secret.strip())
+    if cleaned.lower().startswith("base32:"):
+        cleaned = cleaned[7:]
+    cleaned = cleaned.upper()
+    if not cleaned:
+        return ""
+    if not re.fullmatch(r"[A-Z2-7]+=*", cleaned):
+        raise ValueError("TOTP secret must contain valid Base32 characters (A-Z, 2-7).")
+    # Validate Base32 decodeability (pad to multiple of 8 if unpadded)
+    pad_len = (-len(cleaned)) % 8
+    base64.b32decode(cleaned + ("=" * pad_len), casefold=False)
+    return cleaned
+
+
+def generate_totp_code(secret: str, period: int = 30, digits: int = 6) -> dict[str, Any]:
+    """Compute current RFC 6238 TOTP code and remaining validity seconds (never returns secret)."""
+    cleaned = normalize_base32_totp(secret)
+    if not cleaned:
+        raise ValueError("Empty TOTP secret.")
+    pad_len = (-len(cleaned)) % 8
+    key = base64.b32decode(cleaned + ("=" * pad_len), casefold=False)
+    now = int(time.time())
+    counter = now // period
+    remaining = period - (now % period)
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    binary = struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF
+    code = str(binary % (10**digits)).zfill(digits)
+    return {"code": code, "remaining": remaining, "period": period}
+
+
+def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    shift = 0
+    result = 0
+    while pos < len(buf):
+        b = buf[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, pos
+        shift += 7
+        if shift > 63:
+            raise ValueError("Invalid protobuf varint.")
+    raise ValueError("Truncated protobuf varint.")
+
+
+def _parse_otpauth_migration(uri: str) -> dict[str, str]:
+    """Parse Google Authenticator otpauth-migration://offline?data=... URI."""
+    parsed = urllib.parse.urlparse(uri)
+    qs = urllib.parse.parse_qs(parsed.query)
+    raw_data_list = qs.get("data")
+    if not raw_data_list:
+        raise ValueError("Migration QR code is missing 'data' parameter.")
+    payload = base64.b64decode(raw_data_list[0])
+
+    pos = 0
+    entries: list[dict[str, Any]] = []
+    while pos < len(payload):
+        tag, pos = _read_varint(payload, pos)
+        field_num, wire = tag >> 3, tag & 0x07
+        if wire == 2:
+            length, pos = _read_varint(payload, pos)
+            chunk = payload[pos : pos + length]
+            pos += length
+            if field_num == 1:
+                # OtpParameters submessage
+                sub_pos = 0
+                entry: dict[str, Any] = {"secret": b"", "name": "", "issuer": "", "type": 2}
+                while sub_pos < len(chunk):
+                    s_tag, sub_pos = _read_varint(chunk, sub_pos)
+                    s_field, s_wire = s_tag >> 3, s_tag & 0x07
+                    if s_wire == 2:
+                        s_len, sub_pos = _read_varint(chunk, sub_pos)
+                        s_val = chunk[sub_pos : sub_pos + s_len]
+                        sub_pos += s_len
+                        if s_field == 1:
+                            entry["secret"] = s_val
+                        elif s_field == 2:
+                            entry["name"] = s_val.decode("utf-8", errors="replace")
+                        elif s_field == 3:
+                            entry["issuer"] = s_val.decode("utf-8", errors="replace")
+                    elif s_wire == 0:
+                        val, sub_pos = _read_varint(chunk, sub_pos)
+                        if s_field == 6:
+                            entry["type"] = val
+                    else:
+                        break
+                if entry["secret"] and entry["type"] == 2:
+                    entries.append(entry)
+        elif wire == 0:
+            _, pos = _read_varint(payload, pos)
+        else:
+            break
+
+    if not entries:
+        raise ValueError("No TOTP account found inside Google Authenticator migration QR.")
+    first = entries[0]
+    secret_b32 = base64.b32encode(first["secret"]).decode("ascii").rstrip("=")
+    return {
+        "secret": normalize_base32_totp(secret_b32),
+        "issuer": first["issuer"].strip(),
+        "account": first["name"].strip(),
+    }
+
+
+def parse_totp_qr_payload(raw_text: str) -> dict[str, str]:
+    """Extract normalized Base32 TOTP secret and display metadata from QR payload."""
+    text = raw_text.strip()
+    if not text:
+        raise ValueError("Decoded QR code is empty.")
+
+    lower = text.lower()
+    if lower.startswith("otpauth-migration://"):
+        return _parse_otpauth_migration(text)
+
+    if lower.startswith("otpauth://"):
+        parsed = urllib.parse.urlparse(text)
+        if parsed.netloc.lower() != "totp":
+            raise ValueError(f"Unsupported OTP type '{parsed.netloc}'; only TOTP is supported.")
+        qs = urllib.parse.parse_qs(parsed.query)
+        secret_vals = qs.get("secret") or qs.get("SECRET")
+        if not secret_vals or not secret_vals[0].strip():
+            raise ValueError("otpauth://totp QR code does not contain a 'secret' parameter.")
+        secret = normalize_base32_totp(secret_vals[0])
+
+        label = urllib.parse.unquote(parsed.path.lstrip("/")).strip()
+        issuer = (qs.get("issuer", [""])[0] or "").strip()
+        account = label
+        if ":" in label:
+            lbl_issuer, lbl_account = label.split(":", 1)
+            if not issuer:
+                issuer = lbl_issuer.strip()
+            account = lbl_account.strip()
+        return {"secret": secret, "issuer": issuer, "account": account}
+
+    # Fallback: raw Base32 secret encoded directly in QR
+    return {"secret": normalize_base32_totp(text), "issuer": "", "account": ""}
+
+
+def decode_totp_qr_bytes(image_bytes: bytes) -> dict[str, str]:
+    """Decode a TOTP QR code image strictly in memory without touching disk."""
+    if not image_bytes:
+        raise ValueError("Uploaded file is empty.")
+    if len(image_bytes) > 5 * 1024 * 1024:
+        raise ValueError("QR image exceeds maximum size (5 MB).")
+
+    Image.MAX_IMAGE_PIXELS = 25_000_000
+    try:
+        img = Image.open(io.BytesIO(image_bytes))
+        img.load()
+    except Exception as exc:
+        raise ValueError("Uploaded file is not a valid image (PNG, JPEG, WebP, GIF, BMP).") from exc
+
+    gray = img.convert("L")
+    candidates = [
+        img.convert("RGB"),
+        gray,
+        ImageOps.autocontrast(gray),
+        ImageOps.invert(gray),
+        ImageOps.autocontrast(ImageOps.invert(gray)),
+    ]
+    if min(gray.size) < 300:
+        w, h = gray.size
+        candidates.append(gray.resize((w * 2, h * 2), Image.Resampling.NEAREST))
+        candidates.append(ImageOps.invert(gray).resize((w * 2, h * 2), Image.Resampling.NEAREST))
+
+    decoded_texts: list[str] = []
+    for candidate in candidates:
+        results = zbar_decode(candidate, symbols=[ZBarSymbol.QRCODE])
+        if results:
+            for item in results:
+                txt = item.data.decode("utf-8", errors="strict").strip()
+                if txt:
+                    decoded_texts.append(txt)
+            if decoded_texts:
+                break
+
+    if not decoded_texts:
+        raise ValueError("No QR code found in the uploaded image. Try a clearer crop of the QR code.")
+
+    last_err: Exception | None = None
+    for txt in decoded_texts:
+        try:
+            return parse_totp_qr_payload(txt)
+        except Exception as exc:
+            last_err = exc
+    raise ValueError(str(last_err) if last_err else "QR code did not contain a valid TOTP secret.")
+
+
+def load_mode_env() -> dict[str, str]:
+    """Load /etc/anyconnect-gw/mode.env key/value pairs."""
+    result: dict[str, str] = {
+        "EGRESS_MODE": "wireguard",
+        "CLIENT_IF": "wg0",
+        "CLIENT_IP": "10.66.66.1",
+        "VLAN_TAG": "",
+        "CT_IP": "",
+        "CT_GATEWAY": "",
+        "CT_HOSTNAME": "anyconnect-gw",
+    }
+    if MODE_ENV_PATH.exists():
+        for line in MODE_ENV_PATH.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            result[k.strip()] = v.strip().strip('"').strip("'")
+    live_ip = get_eth0_ipv4()
+    if live_ip:
+        result["CT_IP"] = live_ip
+    return result
+
+
+def get_eth0_ipv4() -> str:
+    """Return the primary global IPv4 address assigned to eth0."""
+    try:
+        out = subprocess.check_output(
+            ["ip", "-4", "-o", "addr", "show", "dev", "eth0", "scope", "global"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 4:
+                return parts[3].split("/")[0]
+    except Exception:
+        pass
+    return ""
+
+
+def scrub_log_text(text: str, config: dict[str, Any] | None = None) -> str:
+    """Scrub sensitive tokens, cookies, passwords, and TOTP secrets from log lines."""
+    scrubbed = text
+    if config:
+        for key in ("password", "totp_secret"):
+            val = config.get(key)
+            if isinstance(val, str) and len(val) >= 4:
+                scrubbed = scrubbed.replace(val, "[REDACTED]")
+                if key == "totp_secret":
+                    cleaned = re.sub(r"[\s-]+", "", val).upper()
+                    if len(cleaned) >= 4:
+                        scrubbed = scrubbed.replace(cleaned, "[REDACTED]")
+                        scrubbed = scrubbed.replace(cleaned.lower(), "[REDACTED]")
+    for pattern, repl in _SCRUB_PATTERNS:
+        scrubbed = pattern.sub(repl, scrubbed)
+    return scrubbed
+PYEOF
+
+  cat <<'PYEOF' >"${APP_DIR}/vpn_runner.py"
+"""OpenConnect VPN runner with in-memory credential decryption and bounded backoff."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from crypto_store import RUNTIME_DIR, decrypt_config, load_mode_env, normalize_base32_totp
+
+BACKOFF_PATH = RUNTIME_DIR / "backoff.json"
+MANUAL_DISCONNECT_PATH = RUNTIME_DIR / "manual-disconnect"
+
+_shutdown_requested = False
+_child_proc: subprocess.Popen[bytes] | None = None
+
+
+def _handle_signal(signum: int, _frame: object) -> None:
+    global _shutdown_requested
+    _shutdown_requested = True
+    if _child_proc is not None and _child_proc.poll() is None:
+        try:
+            _child_proc.send_signal(signal.SIGTERM)
+        except OSError:
+            pass
+
+
+def _read_backoff() -> dict[str, float | int]:
+    try:
+        if BACKOFF_PATH.exists():
+            return json.loads(BACKOFF_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {"failures": 0, "last_exit": 0.0}
+
+
+def _write_backoff(failures: int, last_exit: float) -> None:
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(BACKOFF_PATH), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump({"failures": failures, "last_exit": last_exit}, fh)
+
+
+def _interruptible_sleep(seconds: int) -> None:
+    deadline = time.monotonic() + seconds
+    while not _shutdown_requested and time.monotonic() < deadline:
+        time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+
+
+def _create_secret_memfd(config_text: str) -> int:
+    """Create an in-memory file descriptor holding OpenConnect sensitive config."""
+    data = config_text.encode("utf-8")
+    if hasattr(os, "memfd_create"):
+        fd = os.memfd_create("oc-cfg", 0)
+        os.write(fd, data)
+        os.lseek(fd, 0, os.SEEK_SET)
+        return fd
+    r_fd, w_fd = os.pipe()
+    os.write(w_fd, data)
+    os.close(w_fd)
+    return r_fd
+
+
+def _ensure_eth0_default_route() -> None:
+    """Restore eth0 default route if tun0 is absent and main table has no default route."""
+    if Path("/sys/class/net/tun0").exists():
+        return
+    try:
+        out = subprocess.check_output(["ip", "-4", "route", "show", "default"], text=True, timeout=3)
+        if out.strip():
+            return
+        gw = load_mode_env().get("CT_GATEWAY", "").strip()
+        if gw:
+            subprocess.run(
+                ["ip", "-4", "route", "replace", "default", "via", gw, "dev", "eth0", "onlink"],
+                check=False,
+                timeout=3,
+            )
+    except Exception:
+        pass
+
+
+def main() -> int:
+    global _child_proc
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    if MANUAL_DISCONNECT_PATH.exists():
+        print("Manual disconnect flag is set; exiting cleanly.", flush=True)
+        return 0
+
+    _ensure_eth0_default_route()
+
+    cfg = decrypt_config()
+    if not cfg:
+        print("VPN is not configured yet (/etc/anyconnect-gw/config.enc missing).", flush=True)
+        return 0
+
+    server_uri = (cfg.get("server_uri") or "").strip()
+    username = (cfg.get("username") or "").strip()
+    password = cfg.get("password") or ""
+    totp_raw = (cfg.get("totp_secret") or "").strip()
+    auth_group = (cfg.get("auth_group") or "").strip()
+    server_cert_pin = (cfg.get("server_cert_pin") or "").strip()
+
+    if not server_uri or not username or not password:
+        print("Incomplete VPN configuration (server_uri, username, password required).", file=sys.stderr, flush=True)
+        return 1
+
+    # Bounded restart backoff for consecutive rapid failures (0s, 15s, 30s, 60s, max 105s + systemd 15s = 120s cap)
+    backoff_state = _read_backoff()
+    failures = int(backoff_state.get("failures", 0))
+    if failures > 0:
+        extra_delay = min(105, 15 * (2 ** (failures - 1)))
+        print(f"Applying bounded restart backoff ({extra_delay}s extra delay after {failures} consecutive failure(s))...", flush=True)
+        _interruptible_sleep(extra_delay)
+        if _shutdown_requested:
+            return 0
+
+    openconnect_bin = shutil.which("openconnect") or "/usr/sbin/openconnect"
+    cmd = [
+        openconnect_bin,
+        "--protocol=anyconnect",
+        "--passwd-on-stdin",
+        "--non-inter",
+        "--interface=tun0",
+        "--script=/opt/anyconnect-gw/vpnc-script-wrapper.sh",
+        "--user",
+        username,
+    ]
+
+    pass_fds: tuple[int, ...] = ()
+    cfg_fd: int | None = None
+
+    if totp_raw:
+        totp_clean = normalize_base32_totp(totp_raw)
+        cfg_fd = _create_secret_memfd(f"token-secret=base32:{totp_clean}\n")
+        pass_fds = (cfg_fd,)
+        cmd.extend(["--token-mode=totp", f"--config=/proc/self/fd/{cfg_fd}"])
+
+    if auth_group:
+        cmd.extend(["--authgroup", auth_group])
+    if server_cert_pin:
+        cmd.extend(["--servercert", server_cert_pin])
+
+    cmd.append(server_uri)
+
+    start_ts = time.monotonic()
+    print(f"Starting OpenConnect session to {server_uri} (user={username}, totp={'enabled' if totp_raw else 'disabled'})...", flush=True)
+
+    try:
+        _child_proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            pass_fds=pass_fds,
+        )
+        # Immediately close parent copy of secret memfd once child has inherited it
+        if cfg_fd is not None:
+            os.close(cfg_fd)
+            cfg_fd = None
+
+        assert _child_proc.stdin is not None
+        try:
+            _child_proc.stdin.write((password + "\n").encode("utf-8"))
+            _child_proc.stdin.flush()
+        except BrokenPipeError:
+            pass
+        finally:
+            _child_proc.stdin.close()
+
+        rc = _child_proc.wait()
+    finally:
+        if cfg_fd is not None:
+            try:
+                os.close(cfg_fd)
+            except OSError:
+                pass
+        _child_proc = None
+
+    elapsed = time.monotonic() - start_ts
+    if _shutdown_requested:
+        _write_backoff(0, time.time())
+        print("OpenConnect terminated cleanly on signal.", flush=True)
+        return 0
+
+    if elapsed >= 60.0:
+        # Session was healthy (e.g., 12-hour corporate timeout) -> immediate fast reconnect
+        _write_backoff(0, time.time())
+        print(f"OpenConnect exited after {int(elapsed)}s (rc={rc}); resetting backoff for reconnect.", flush=True)
+    else:
+        next_failures = min(failures + 1, 6)
+        _write_backoff(next_failures, time.time())
+        print(f"OpenConnect exited prematurely after {int(elapsed)}s (rc={rc}); failure count={next_failures}.", file=sys.stderr, flush=True)
+
+    return rc if rc != 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+PYEOF
+
+  cat <<'PYEOF' >"${APP_DIR}/watchdog.py"
+"""AnyConnect VPN tunnel health watchdog (runs every 60s via systemd timer)."""
+
+from __future__ import annotations
+
+import ipaddress
+import os
+import random
+import socket
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+from crypto_store import CONFIG_ENC_PATH, DNS_UPSTREAM_PATH, RUNTIME_DIR, decrypt_config
+
+FAIL_COUNT_PATH = RUNTIME_DIR / "watchdog-failures"
+MANUAL_DISCONNECT_PATH = RUNTIME_DIR / "manual-disconnect"
+BACKOFF_PATH = RUNTIME_DIR / "backoff.json"
+
+
+def _read_failures() -> int:
+    try:
+        return int(FAIL_COUNT_PATH.read_text(encoding="utf-8").strip())
+    except Exception:
+        return 0
+
+
+def _write_failures(count: int) -> None:
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(FAIL_COUNT_PATH), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(f"{count}\n")
+
+
+def _tun0_has_ipv4() -> bool:
+    if not Path("/sys/class/net/tun0").exists():
+        return False
+    try:
+        out = subprocess.check_output(
+            ["ip", "-4", "-o", "addr", "show", "dev", "tun0"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+        return " inet " in out
+    except Exception:
+        return False
+
+
+def _read_vpn_dns_servers() -> list[str]:
+    servers: list[str] = []
+    if DNS_UPSTREAM_PATH.exists():
+        for line in DNS_UPSTREAM_PATH.read_text(encoding="utf-8").splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2 and parts[0] == "nameserver":
+                servers.append(parts[1])
+    return servers
+
+
+def _build_dns_query(hostname: str) -> tuple[int, bytes]:
+    txid = random.randint(1, 65535)
+    header = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0)
+    qname = b"".join(
+        bytes([len(label)]) + label.encode("ascii")
+        for label in hostname.strip(".").split(".")
+        if label
+    ) + b"\x00"
+    question = qname + struct.pack("!HH", 1, 1)  # Type A, Class IN
+    return txid, header + question
+
+
+def _dns_query_over_tun0(hostname: str, server_ip: str, timeout: float = 3.0) -> bool:
+    """Send a fresh uncached UDP DNS query directly to corporate DNS via tun0."""
+    txid, packet = _build_dns_query(hostname)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(timeout)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"tun0\x00")
+        sock.sendto(packet, (server_ip, 53))
+        resp, _ = sock.recvfrom(512)
+        if len(resp) < 12:
+            return False
+        resp_txid, flags, _qd, ancount, _ns, _ar = struct.unpack("!HHHHHH", resp[:12])
+        rcode = flags & 0x000F
+        return resp_txid == txid and rcode == 0 and ancount >= 1
+    except Exception:
+        return False
+    finally:
+        sock.close()
+
+
+def _ping_over_tun0(target: str) -> bool:
+    try:
+        res = subprocess.run(
+            ["ping", "-c", "1", "-W", "3", "-I", "tun0", target],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _check_target(target: str) -> tuple[bool, str]:
+    target = target.strip()
+    if not target:
+        return True, "tun0 is up (no watchdog target configured)"
+
+    is_ip = False
+    try:
+        ipaddress.ip_address(target)
+        is_ip = True
+    except ValueError:
+        is_ip = False
+
+    if is_ip:
+        if _ping_over_tun0(target):
+            return True, f"ICMP reply received from {target} via tun0"
+        return False, f"No ICMP reply from {target} via tun0"
+
+    dns_servers = _read_vpn_dns_servers()
+    for ns in dns_servers:
+        if _dns_query_over_tun0(target, ns):
+            return True, f"DNS record {target} resolved via corporate DNS {ns} over tun0"
+
+    if _ping_over_tun0(target):
+        return True, f"Host {target} responded to ping via tun0"
+
+    return False, f"Watchdog target '{target}' failed live DNS/ICMP verification over tun0"
+
+
+def main() -> int:
+    if not CONFIG_ENC_PATH.exists():
+        _write_failures(0)
+        return 0
+    if MANUAL_DISCONNECT_PATH.exists():
+        _write_failures(0)
+        return 0
+
+    cfg = decrypt_config()
+    if not cfg:
+        _write_failures(0)
+        return 0
+
+    target = (cfg.get("watchdog_target") or "").strip()
+    prev_failures = _read_failures()
+
+    if not _tun0_has_ipv4():
+        ok, reason = False, "tun0 interface is missing or has no IPv4 address"
+    else:
+        ok, reason = _check_target(target)
+
+    if ok:
+        if prev_failures > 0:
+            print(f"Watchdog recovered: {reason}", flush=True)
+        _write_failures(0)
+        return 0
+
+    failures = prev_failures + 1
+    _write_failures(failures)
+    print(f"Watchdog check failed ({failures}/2): {reason}", file=sys.stderr, flush=True)
+
+    if failures >= 2:
+        print("Two consecutive watchdog checks failed; restarting anyconnect-vpn.service...", file=sys.stderr, flush=True)
+        _write_failures(0)
+        BACKOFF_PATH.unlink(missing_ok=True)
+        subprocess.run(["systemctl", "reset-failed", "anyconnect-vpn.service"], check=False)
+        subprocess.run(["systemctl", "restart", "anyconnect-vpn.service"], check=False)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+PYEOF
+
+  cat <<'PYEOF' >"${APP_DIR}/webui.py"
+"""Lightweight HTTPS FastAPI configuration & status UI for anyconnect-gw."""
+
+from __future__ import annotations
+
+import hmac
+import re
+import secrets
+import subprocess
+import time
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile, status
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.templating import Jinja2Templates
+
+from crypto_store import (
+    RUNTIME_DIR,
+    UDM_WG_CONF_PATH,
+    decode_totp_qr_bytes,
+    decrypt_config,
+    encrypt_config,
+    generate_totp_code,
+    load_mode_env,
+    normalize_base32_totp,
+    scrub_log_text,
+    set_admin_password,
+    verify_admin_password,
+)
+
+APP_DIR = Path("/opt/anyconnect-gw")
+TEMPLATES = Jinja2Templates(directory=str(APP_DIR / "templates"))
+SESSION_COOKIE = "anyconnect_gw_session"
+SESSION_TTL_SECONDS = 12 * 3600
+LOGIN_WINDOW_SECONDS = 300
+LOGIN_MAX_ATTEMPTS = 10
+
+MANUAL_DISCONNECT_PATH = RUNTIME_DIR / "manual-disconnect"
+CONNECTED_AT_PATH = RUNTIME_DIR / "connected-at"
+BACKOFF_PATH = RUNTIME_DIR / "backoff.json"
+FAIL_COUNT_PATH = RUNTIME_DIR / "watchdog-failures"
+
+# In-memory sessions: token -> {"expires": float, "csrf": str}
+_SESSIONS: dict[str, dict[str, Any]] = {}
+_LOGIN_ATTEMPTS: dict[str, list[float]] = defaultdict(list)
+
+app = FastAPI(title="AnyConnect VPN Gateway", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next: Any) -> Response:
+    response: Response = await call_next(request)
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'"
+    )
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _prune_sessions() -> None:
+    now = time.time()
+    expired = [tok for tok, meta in _SESSIONS.items() if meta["expires"] <= now]
+    for tok in expired:
+        _SESSIONS.pop(tok, None)
+
+
+def _get_session(request: Request) -> dict[str, Any] | None:
+    _prune_sessions()
+    token = request.cookies.get(SESSION_COOKIE)
+    if not token:
+        return None
+    meta = _SESSIONS.get(token)
+    if not meta or meta["expires"] <= time.time():
+        _SESSIONS.pop(token, None)
+        return None
+    return meta
+
+
+def _require_session_api(request: Request) -> dict[str, Any]:
+    sess = _get_session(request)
+    if not sess:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required.")
+    return sess
+
+
+def _verify_csrf(request: Request, sess: dict[str, Any], form_token: str | None = None) -> None:
+    candidate = form_token or request.headers.get("X-CSRF-Token", "")
+    if not candidate or not hmac.compare_digest(candidate, str(sess["csrf"])):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid CSRF token.")
+
+
+def _check_rate_limit(client_ip: str) -> None:
+    now = time.time()
+    recent = [ts for ts in _LOGIN_ATTEMPTS[client_ip] if now - ts < LOGIN_WINDOW_SECONDS]
+    _LOGIN_ATTEMPTS[client_ip] = recent
+    if len(recent) >= LOGIN_MAX_ATTEMPTS:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed login attempts. Try again in 5 minutes.",
+        )
+
+
+def _format_duration(seconds: int) -> str:
+    if seconds < 0:
+        seconds = 0
+    days, rem = divmod(seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    parts: list[str] = []
+    if days:
+        parts.append(f"{days}d")
+    if hours or days:
+        parts.append(f"{hours}h")
+    if minutes or hours or days:
+        parts.append(f"{minutes}m")
+    parts.append(f"{secs}s")
+    return " ".join(parts)
+
+
+def _run_cmd(args: list[str], timeout: float = 4.0) -> tuple[int, str]:
+    try:
+        res = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return res.returncode, res.stdout.strip()
+    except Exception:
+        return 1, ""
+
+
+def _get_tun0_info() -> dict[str, Any]:
+    if not Path("/sys/class/net/tun0").exists():
+        return {"up": False, "ip": None, "mtu": None}
+    rc, out = _run_cmd(["ip", "-4", "-o", "addr", "show", "dev", "tun0"])
+    ip_addr = None
+    if rc == 0 and out:
+        parts = out.split()
+        if len(parts) >= 4:
+            ip_addr = parts[3].split("/")[0]
+    mtu = None
+    mtu_path = Path("/sys/class/net/tun0/mtu")
+    if mtu_path.exists():
+        try:
+            mtu = int(mtu_path.read_text(encoding="utf-8").strip())
+        except Exception:
+            pass
+    return {"up": bool(ip_addr), "ip": ip_addr, "mtu": mtu}
+
+
+def _get_wg_handshake() -> dict[str, Any]:
+    rc, out = _run_cmd(["wg", "show", "wg0", "latest-handshakes"])
+    if rc != 0 or not out:
+        return {"epoch": 0, "iso": None, "ago": "No handshake yet"}
+    latest = 0
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1].isdigit():
+            latest = max(latest, int(parts[1]))
+    if latest == 0:
+        return {"epoch": 0, "iso": None, "ago": "No handshake yet"}
+    iso = datetime.fromtimestamp(latest, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    age = max(0, int(time.time()) - latest)
+    return {"epoch": latest, "iso": iso, "ago": f"{_format_duration(age)} ago"}
+
+
+def _collect_status() -> dict[str, Any]:
+    mode_env = load_mode_env()
+    tun0 = _get_tun0_info()
+    _, svc_state = _run_cmd(["systemctl", "is-active", "anyconnect-vpn.service"])
+    _, nft_state = _run_cmd(["systemctl", "is-active", "nftables.service"])
+
+    uptime_seconds = 0
+    uptime_human = "—"
+    if tun0["up"] and CONNECTED_AT_PATH.exists():
+        try:
+            started = int(CONNECTED_AT_PATH.read_text(encoding="utf-8").strip())
+            uptime_seconds = max(0, int(time.time()) - started)
+            uptime_human = _format_duration(uptime_seconds)
+        except Exception:
+            pass
+
+    watchdog_failures = 0
+    if FAIL_COUNT_PATH.exists():
+        try:
+            watchdog_failures = int(FAIL_COUNT_PATH.read_text(encoding="utf-8").strip())
+        except Exception:
+            pass
+
+    result: dict[str, Any] = {
+        "egress_mode": mode_env["EGRESS_MODE"],
+        "client_if": mode_env["CLIENT_IF"],
+        "client_ip": mode_env["CLIENT_IP"],
+        "vlan_tag": mode_env.get("VLAN_TAG", ""),
+        "ct_ip": mode_env["CT_IP"],
+        "hostname": mode_env["CT_HOSTNAME"],
+        "tunnel_up": tun0["up"],
+        "tunnel_ip": tun0["ip"],
+        "tunnel_mtu": tun0["mtu"],
+        "service_state": svc_state or "inactive",
+        "manual_disconnect": MANUAL_DISCONNECT_PATH.exists(),
+        "uptime_seconds": uptime_seconds,
+        "uptime_human": uptime_human,
+        "killswitch_active": nft_state == "active",
+        "watchdog_failures": watchdog_failures,
+        "wireguard_handshake": None,
+    }
+    if mode_env["EGRESS_MODE"] == "wireguard":
+        result["wireguard_handshake"] = _get_wg_handshake()
+    return result
+
+
+def _safe_config_view(sess: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Return non-secret configuration fields and boolean indicators for stored secrets."""
+    cfg = decrypt_config() or {}
+    return {
+        "configured": bool(cfg),
+        "server_uri": cfg.get("server_uri", ""),
+        "auth_group": cfg.get("auth_group", ""),
+        "server_cert_pin": cfg.get("server_cert_pin", ""),
+        "username": cfg.get("username", ""),
+        "watchdog_target": cfg.get("watchdog_target", ""),
+        "password_set": bool(cfg.get("password")),
+        "totp_secret_set": bool(cfg.get("totp_secret")),
+        "pending_totp_set": bool(sess and sess.get("pending_totp_secret")),
+        "pending_totp_label": str(sess.get("pending_totp_label", "")) if sess else "",
+    }
+
+
+@app.get("/login", response_class=HTMLResponse)
+async def login_page(request: Request) -> Response:
+    if _get_session(request):
+        return RedirectResponse(url="/", status_code=status.HTTP_303_SEE_OTHER)
+    mode_env = load_mode_env()
+    return TEMPLATES.TemplateResponse(
+        request=request,
+        name="login.html",
+        context={"error": None, "hostname": mode_env["CT_HOSTNAME"]},
+    )
+
+
+@app.post("/login", response_class=HTMLResponse)
+async def login_submit(request: Request, password: str = Form(...)) -> Response:
+    client_ip = request.client.host if request.client else "unknown"
+    try:
+        _check_rate_limit(client_ip)
+    except HTTPException as exc:
+        mode_env = load_mode_env()
+        return TEMPLATES.TemplateResponse(
+            request=request,
+            name="login.html",
+            context={"error": exc.detail, "hostname": mode_env["CT_HOSTNAME"]},
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        )
+
+    if not verify_admin_password(password):
+        _LOGIN_ATTEMPTS[client_ip].append(time.time())
+        mode_env = load_mode_env()
+        return TEMPLATES.TemplateResponse(
+            request=request,
+            name="login.html",
+            context={"error": "Invalid password.", "hostname": mode_env["CT_HOSTNAME"]},
+            status_code=status.HTTP_401_UNAUTHORIZED,
+        )
+
+    _LOGIN_ATTEMPTS.pop(client_ip, None)
+    token = secrets.token_urlsafe(32)
+    _SESSIONS[token] = {
+        "expires": time.time() + SESSION_TTL_SECONDS,
+        "csrf": secrets.token_urlsafe(24),
+    }
+    resp = RedirectResponse(url="/", status_code=status.HTTP_303_SEE_OTHER)
+    resp.set_cookie(
+        key=SESSION_COOKIE,
+        value=token,
+        max_age=SESSION_TTL_SECONDS,
+        httponly=True,
+        secure=True,
+        samesite="strict",
+    )
+    return resp
+
+
+@app.post("/logout")
+async def logout(request: Request, csrf_token: str = Form("")) -> Response:
+    sess = _get_session(request)
+    if sess:
+        _verify_csrf(request, sess, csrf_token)
+    token = request.cookies.get(SESSION_COOKIE)
+    if token:
+        _SESSIONS.pop(token, None)
+    resp = RedirectResponse(url="/login", status_code=status.HTTP_303_SEE_OTHER)
+    resp.delete_cookie(SESSION_COOKIE)
+    return resp
+
+
+@app.get("/", response_class=HTMLResponse)
+async def dashboard(request: Request) -> Response:
+    sess = _get_session(request)
+    if not sess:
+        return RedirectResponse(url="/login", status_code=status.HTTP_303_SEE_OTHER)
+    return TEMPLATES.TemplateResponse(
+        request=request,
+        name="index.html",
+        context={
+            "status": _collect_status(),
+            "config": _safe_config_view(sess),
+            "csrf_token": sess["csrf"],
+        },
+    )
+
+
+@app.get("/api/status")
+async def api_status(request: Request) -> JSONResponse:
+    _require_session_api(request)
+    return JSONResponse(_collect_status())
+
+
+@app.get("/api/config")
+async def api_get_config(request: Request) -> JSONResponse:
+    sess = _require_session_api(request)
+    return JSONResponse(_safe_config_view(sess))
+
+
+@app.get("/api/totp-code")
+async def api_totp_code(request: Request) -> JSONResponse:
+    """Return the current ephemeral 6-digit TOTP code + countdown (never the raw secret)."""
+    sess = _require_session_api(request)
+    pending = str(sess.get("pending_totp_secret", "")).strip()
+    if pending:
+        info = generate_totp_code(pending)
+        return JSONResponse({"available": True, "source": "staged", **info})
+    cfg = decrypt_config() or {}
+    saved = str(cfg.get("totp_secret", "")).strip()
+    if saved:
+        info = generate_totp_code(saved)
+        return JSONResponse({"available": True, "source": "saved", **info})
+    return JSONResponse({"available": False, "source": None, "code": None, "remaining": 0, "period": 30})
+
+
+@app.post("/api/totp-qr")
+async def api_upload_totp_qr(request: Request, file: UploadFile = File(...)) -> JSONResponse:
+    """Decode an uploaded TOTP QR code strictly in memory and stage the secret in session."""
+    sess = _require_session_api(request)
+    _verify_csrf(request, sess)
+    raw = await file.read(5 * 1024 * 1024 + 1)
+    if len(raw) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="QR image exceeds maximum size (5 MB).")
+    try:
+        parsed = decode_totp_qr_bytes(raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # Store secret strictly in server-side session memory; NEVER return it in response
+    sess["pending_totp_secret"] = parsed["secret"]
+    label_parts = [p for p in (parsed.get("issuer"), parsed.get("account")) if p]
+    label = " · ".join(label_parts) if label_parts else "Base32 TOTP secret"
+    sess["pending_totp_label"] = label
+    return JSONResponse(
+        {
+            "ok": True,
+            "pending_totp_set": True,
+            "issuer": parsed.get("issuer", ""),
+            "account": parsed.get("account", ""),
+            "label": label,
+            "message": f"QR code decoded ({label}). Click Save & Reconnect to encrypt and apply.",
+        }
+    )
+
+
+@app.post("/api/totp-qr/clear")
+async def api_clear_totp_qr(request: Request) -> JSONResponse:
+    sess = _require_session_api(request)
+    _verify_csrf(request, sess)
+    sess.pop("pending_totp_secret", None)
+    sess.pop("pending_totp_label", None)
+    return JSONResponse({"ok": True, "pending_totp_set": False, "message": "Staged QR secret cleared."})
+
+
+@app.post("/api/config")
+async def api_save_config(request: Request) -> JSONResponse:
+    sess = _require_session_api(request)
+    _verify_csrf(request, sess)
+    body = await request.json()
+
+    existing = decrypt_config() or {}
+
+    server_uri = str(body.get("server_uri", "")).strip()
+    auth_group = str(body.get("auth_group", "")).strip()
+    server_cert_pin = str(body.get("server_cert_pin", "")).strip()
+    username = str(body.get("username", "")).strip()
+    watchdog_target = str(body.get("watchdog_target", "")).strip()
+    new_password = str(body.get("password", ""))
+    new_totp = str(body.get("totp_secret", "")).strip()
+
+    if not server_uri:
+        raise HTTPException(status_code=400, detail="VPN Server URI is required.")
+    if not re.match(r"^[^\s\"'`$\\;|<>]+$", server_uri):
+        raise HTTPException(status_code=400, detail="VPN Server URI contains invalid characters.")
+    if not username:
+        raise HTTPException(status_code=400, detail="Username is required.")
+    if server_cert_pin and not server_cert_pin.startswith("pin-sha256:"):
+        raise HTTPException(status_code=400, detail="Server certificate pin must start with 'pin-sha256:'.")
+
+    password = new_password if new_password else existing.get("password", "")
+    if not password:
+        raise HTTPException(status_code=400, detail="VPN Password is required.")
+
+    pending_totp = str(sess.get("pending_totp_secret", ""))
+    if new_totp:
+        try:
+            totp_secret = normalize_base32_totp(new_totp)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid Base32 TOTP secret: {exc}") from exc
+    elif pending_totp:
+        totp_secret = pending_totp
+    else:
+        totp_secret = existing.get("totp_secret", "")
+
+    if watchdog_target and not re.match(r"^[a-zA-Z0-9._-]+$", watchdog_target):
+        raise HTTPException(status_code=400, detail="Watchdog target must be a valid hostname or IP address.")
+
+    payload = {
+        "server_uri": server_uri,
+        "auth_group": auth_group,
+        "server_cert_pin": server_cert_pin,
+        "username": username,
+        "password": password,
+        "totp_secret": totp_secret,
+        "watchdog_target": watchdog_target,
+    }
+    encrypt_config(payload)
+    sess.pop("pending_totp_secret", None)
+    sess.pop("pending_totp_label", None)
+
+    MANUAL_DISCONNECT_PATH.unlink(missing_ok=True)
+    BACKOFF_PATH.unlink(missing_ok=True)
+    FAIL_COUNT_PATH.unlink(missing_ok=True)
+
+    subprocess.run(["systemctl", "reset-failed", "anyconnect-vpn.service"], check=False)
+    subprocess.run(["systemctl", "restart", "anyconnect-vpn.service"], check=False)
+
+    return JSONResponse({"ok": True, "message": "Configuration encrypted & saved; reconnecting VPN.", "config": _safe_config_view(sess)})
+
+
+@app.post("/api/disconnect")
+async def api_disconnect(request: Request) -> JSONResponse:
+    sess = _require_session_api(request)
+    _verify_csrf(request, sess)
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    MANUAL_DISCONNECT_PATH.write_text("1\n", encoding="utf-8")
+    subprocess.run(["systemctl", "stop", "anyconnect-vpn.service"], check=False)
+    return JSONResponse({"ok": True, "message": "VPN disconnected."})
+
+
+@app.get("/api/logs")
+async def api_logs(request: Request) -> JSONResponse:
+    _require_session_api(request)
+    cfg = decrypt_config()
+    rc, out = _run_cmd(
+        ["journalctl", "-u", "anyconnect-vpn", "--no-pager", "-n", "50", "--output=short-iso"],
+        timeout=5.0,
+    )
+    if rc != 0:
+        return JSONResponse({"lines": ["(Unable to read journalctl output)"]})
+    scrubbed = scrub_log_text(out, cfg)
+    lines = scrubbed.splitlines() if scrubbed else ["(No log entries yet)"]
+    return JSONResponse({"lines": lines})
+
+
+@app.get("/api/wireguard-config")
+async def api_wireguard_config(request: Request) -> Response:
+    _require_session_api(request)
+    mode_env = load_mode_env()
+    if mode_env["EGRESS_MODE"] != "wireguard":
+        raise HTTPException(status_code=404, detail="WireGuard config is only available in wireguard mode.")
+    if not UDM_WG_CONF_PATH.exists():
+        raise HTTPException(status_code=404, detail="udm-wireguard.conf not found.")
+    return FileResponse(
+        path=str(UDM_WG_CONF_PATH),
+        filename="udm-wireguard.conf",
+        media_type="text/plain",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/password")
+async def api_change_password(request: Request) -> JSONResponse:
+    sess = _require_session_api(request)
+    _verify_csrf(request, sess)
+    body = await request.json()
+    current_pw = str(body.get("current_password", ""))
+    new_pw = str(body.get("new_password", ""))
+    if not verify_admin_password(current_pw):
+        raise HTTPException(status_code=400, detail="Current admin password is incorrect.")
+    if len(new_pw) < 10:
+        raise HTTPException(status_code=400, detail="New admin password must be at least 10 characters.")
+    set_admin_password(new_pw)
+    return JSONResponse({"ok": True, "message": "Admin password updated."})
+PYEOF
+
+  cat <<'PYEOF' >"${APP_DIR}/webui_server.py"
+"""Launcher binding AnyConnect-GW HTTPS Web UI strictly to eth0:8443."""
+
+from __future__ import annotations
+
+import sys
+import uvicorn
+
+from crypto_store import CONFIG_DIR, get_eth0_ipv4, load_mode_env
+
+
+def main() -> int:
+    eth0_ip = get_eth0_ipv4() or load_mode_env().get("CT_IP", "")
+    if not eth0_ip:
+        print("Fatal: could not resolve eth0 IPv4 address; refusing to bind to 0.0.0.0.", file=sys.stderr)
+        return 1
+
+    cert_file = str(CONFIG_DIR / "tls.crt")
+    key_file = str(CONFIG_DIR / "tls.key")
+    uvicorn.run(
+        "webui:app",
+        host=eth0_ip,
+        port=8443,
+        ssl_certfile=cert_file,
+        ssl_keyfile=key_file,
+        log_level="warning",
+        access_log=False,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+PYEOF
+
+  cat <<'HTMLEOF' >"${APP_DIR}/templates/login.html"
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign In — {{ hostname }}</title>
+  <style>
+    :root { --bg:#0f172a; --card:#1e293b; --border:#334155; --text:#f8fafc; --muted:#94a3b8; --accent:#38bdf8; --danger:#f87171; }
+    * { box-sizing: border-box; }
+    body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+    .card { width:100%; max-width:380px; background:var(--card); border:1px solid var(--border); border-radius:12px; padding:2rem; box-shadow:0 20px 40px rgba(0,0,0,.45); }
+    h1 { margin:0 0 .35rem; font-size:1.35rem; }
+    p.sub { margin:0 0 1.5rem; color:var(--muted); font-size:.9rem; }
+    label { display:block; font-size:.85rem; color:var(--muted); margin-bottom:.4rem; }
+    input[type=password] { width:100%; padding:.7rem .85rem; border-radius:8px; border:1px solid var(--border); background:#0f172a; color:var(--text); font-size:.95rem; margin-bottom:1.1rem; }
+    input[type=password]:focus { outline:none; border-color:var(--accent); }
+    button { width:100%; padding:.75rem; border:none; border-radius:8px; background:var(--accent); color:#0f172a; font-weight:700; font-size:.95rem; cursor:pointer; }
+    button:hover { opacity:.92; }
+    .error { background:rgba(248,113,113,.15); border:1px solid var(--danger); color:#fecaca; padding:.65rem .8rem; border-radius:8px; font-size:.87rem; margin-bottom:1rem; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>AnyConnect VPN Gateway</h1>
+    <p class="sub">{{ hostname }} · HTTPS Management</p>
+    {% if error %}
+      <div class="error">{{ error }}</div>
+    {% endif %}
+    <form method="post" action="/login">
+      <label for="password">Admin Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+      <button type="submit">Sign In</button>
+    </form>
+  </div>
+</body>
+</html>
+HTMLEOF
+
+  cat <<'HTMLEOF' >"${APP_DIR}/templates/index.html"
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AnyConnect Gateway — {{ status.hostname }}</title>
+  <style>
+    :root { --bg:#0f172a; --card:#1e293b; --border:#334155; --text:#f8fafc; --muted:#94a3b8; --accent:#38bdf8; --ok:#4ade80; --warn:#fbbf24; --danger:#f87171; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; line-height:1.45; }
+    .wrap { max-width:1060px; margin:0 auto; padding:1.5rem 1.2rem 3rem; }
+    header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:1rem; margin-bottom:1.5rem; border-bottom:1px solid var(--border); padding-bottom:1rem; }
+    header h1 { margin:0; font-size:1.35rem; }
+    .badges { display:flex; gap:.5rem; align-items:center; flex-wrap:wrap; }
+    .pill { display:inline-flex; align-items:center; gap:.35rem; padding:.25rem .7rem; border-radius:999px; font-size:.78rem; font-weight:600; border:1px solid var(--border); background:#0f172a; }
+    .pill.up { border-color:var(--ok); color:var(--ok); }
+    .pill.down { border-color:var(--danger); color:var(--danger); }
+    .pill.mode { border-color:var(--accent); color:var(--accent); }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(310px,1fr)); gap:1.2rem; margin-bottom:1.2rem; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:1.25rem; }
+    .card h2 { margin:0 0 1rem; font-size:1.05rem; color:#e2e8f0; display:flex; justify-content:space-between; align-items:center; }
+    .kv { display:grid; grid-template-columns:150px 1fr; gap:.45rem .8rem; font-size:.9rem; }
+    .kv dt { color:var(--muted); }
+    .kv dd { margin:0; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; word-break:break-word; }
+    label { display:block; font-size:.82rem; color:var(--muted); margin:.7rem 0 .25rem; }
+    input[type=text], input[type=password] { width:100%; padding:.6rem .75rem; border-radius:8px; border:1px solid var(--border); background:#0f172a; color:var(--text); font-size:.9rem; }
+    input:focus { outline:none; border-color:var(--accent); }
+    .row2 { display:grid; grid-template-columns:1fr 1fr; gap:.75rem; }
+    @media (max-width:640px) { .row2 { grid-template-columns:1fr; } }
+    .actions { display:flex; flex-wrap:wrap; gap:.6rem; margin-top:1.1rem; }
+    button, a.btn { display:inline-flex; align-items:center; justify-content:center; padding:.6rem 1rem; border-radius:8px; border:1px solid transparent; font-weight:600; font-size:.88rem; cursor:pointer; text-decoration:none; }
+    .btn-primary { background:var(--accent); color:#0f172a; }
+    .btn-danger { background:rgba(248,113,113,.15); border-color:var(--danger); color:#fecaca; }
+    .btn-ghost { background:#0f172a; border-color:var(--border); color:var(--text); }
+    button:hover, a.btn:hover { opacity:.9; }
+    .banner { padding:.7rem .9rem; border-radius:8px; margin-bottom:1rem; font-size:.88rem; display:none; }
+    .banner.ok { display:block; background:rgba(74,222,128,.12); border:1px solid var(--ok); color:#bbf7d0; }
+    .banner.err { display:block; background:rgba(248,113,113,.15); border:1px solid var(--danger); color:#fecaca; }
+    pre.logs { background:#020617; border:1px solid var(--border); border-radius:8px; padding:.9rem; max-height:360px; overflow:auto; font-size:.78rem; line-height:1.45; color:#cbd5e1; white-space:pre-wrap; word-break:break-word; margin:0; }
+    .qr-drop { margin-top:.6rem; padding:.7rem .85rem; border:1px dashed var(--border); border-radius:8px; background:#0f172a; display:flex; align-items:center; justify-content:space-between; gap:.75rem; flex-wrap:wrap; font-size:.82rem; color:var(--muted); }
+    .qr-drop.drag { border-color:var(--accent); background:rgba(56,189,248,.08); color:var(--text); }
+    .qr-status { color:var(--ok); font-weight:600; font-size:.82rem; }
+    .totp-box { display:inline-flex; align-items:center; gap:.55rem; }
+    .totp-code { font-size:1.15rem; font-weight:700; letter-spacing:.14em; color:var(--accent); }
+    .totp-meta { font-size:.78rem; color:var(--muted); }
+    details { margin-top:1rem; border-top:1px solid var(--border); padding-top:.8rem; }
+    summary { cursor:pointer; color:var(--muted); font-size:.85rem; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>Cisco AnyConnect VPN Gateway</h1>
+        <div class="badges" style="margin-top:.4rem;">
+          <span id="tunnel-pill" class="pill {{ 'up' if status.tunnel_up else 'down' }}">{{ 'Tunnel UP' if status.tunnel_up else 'Tunnel DOWN' }}</span>
+          <span class="pill mode">{{ 'WireGuard Bridge' if status.egress_mode == 'wireguard' else 'VLAN Gateway (VLAN ' ~ status.vlan_tag ~ ')' }}</span>
+          <span id="ks-pill" class="pill {{ 'up' if status.killswitch_active else 'down' }}">Kill Switch: {{ 'Active' if status.killswitch_active else 'Inactive' }}</span>
+        </div>
+      </div>
+      <div class="badges">
+        {% if status.egress_mode == 'wireguard' %}
+          <a class="btn btn-ghost" href="/api/wireguard-config">Download udm-wireguard.conf</a>
+        {% endif %}
+        <form method="post" action="/logout" style="margin:0;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit" class="btn-ghost">Sign Out</button>
+        </form>
+      </div>
+    </header>
+
+    <div id="banner" class="banner"></div>
+
+    <div class="grid">
+      <section class="card">
+        <h2>
+          Tunnel Status
+          <button type="button" class="btn-ghost" style="padding:.3rem .65rem;font-size:.78rem;" onclick="refreshStatus()">Refresh</button>
+        </h2>
+        <dl class="kv">
+          <dt>Tunnel State</dt><dd id="st-tunnel">{{ 'UP' if status.tunnel_up else 'DOWN' }} ({{ status.service_state }})</dd>
+          <dt>Uptime</dt><dd id="st-uptime">{{ status.uptime_human }}</dd>
+          <dt>Assigned Tunnel IP</dt><dd id="st-tunip">{{ status.tunnel_ip or '—' }}{% if status.tunnel_mtu %} (MTU {{ status.tunnel_mtu }}){% endif %}</dd>
+          <dt>Gateway IP (eth0)</dt><dd>{{ status.ct_ip }}:8443</dd>
+          <dt>Client Interface</dt><dd>{{ status.client_if }} ({{ status.client_ip }})</dd>
+          {% if status.egress_mode == 'wireguard' %}
+            <dt>WG Latest Handshake</dt><dd id="st-wg">{{ status.wireguard_handshake.ago if status.wireguard_handshake else 'No handshake yet' }}</dd>
+          {% endif %}
+          <dt>Watchdog Failures</dt><dd id="st-wd">{{ status.watchdog_failures }} / 2</dd>
+          <dt>Current TOTP Code</dt>
+          <dd>
+            <span class="totp-box">
+              <span id="st-totp-code" class="totp-code">—</span>
+              <span id="st-totp-meta" class="totp-meta"></span>
+            </span>
+          </dd>
+        </dl>
+        <div class="actions">
+          <button type="button" class="btn-danger" onclick="disconnectVpn()">Disconnect</button>
+          {% if status.egress_mode == 'wireguard' %}
+            <a class="btn btn-ghost" href="/api/wireguard-config">Download udm-wireguard.conf</a>
+          {% endif %}
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>VPN Configuration (AES-256-GCM Encrypted)</h2>
+        <form id="cfg-form" onsubmit="saveConfig(event)">
+          <label for="server_uri">VPN Server URI</label>
+          <input id="server_uri" name="server_uri" type="text" placeholder="https://vpn.example.com" value="{{ config.server_uri }}" required>
+
+          <div class="row2">
+            <div>
+              <label for="auth_group">Auth Group (optional)</label>
+              <input id="auth_group" name="auth_group" type="text" placeholder="e.g. Employees" value="{{ config.auth_group }}">
+            </div>
+            <div>
+              <label for="username">Username</label>
+              <input id="username" name="username" type="text" value="{{ config.username }}" required>
+            </div>
+          </div>
+
+          <label for="server_cert_pin">Server Certificate Pin (optional, pin-sha256:...)</label>
+          <input id="server_cert_pin" name="server_cert_pin" type="text" placeholder="pin-sha256:..." value="{{ config.server_cert_pin }}">
+
+          <div class="row2">
+            <div>
+              <label for="password">VPN Password {% if config.password_set %}(saved){% endif %}</label>
+              <input id="password" name="password" type="password" autocomplete="new-password"
+                     placeholder="{{ '•••••••• (leave blank to keep)' if config.password_set else 'Enter VPN password' }}">
+            </div>
+            <div>
+              <label for="totp_secret">Base32 TOTP Secret {% if config.totp_secret_set %}(saved){% endif %}</label>
+              <input id="totp_secret" name="totp_secret" type="password" autocomplete="off"
+                     placeholder="{{ '•••••••• (leave blank to keep)' if config.totp_secret_set else 'Base32 secret or upload QR below' }}">
+            </div>
+          </div>
+
+          <div id="qr-drop" class="qr-drop">
+            <div>
+              <strong>Upload TOTP QR Code</strong>
+              <div id="qr-status" class="{{ 'qr-status' if config.pending_totp_set else '' }}">
+                {% if config.pending_totp_set %}
+                  ✓ QR staged ({{ config.pending_totp_label }}) — click Save &amp; Reconnect
+                {% else %}
+                  Drop, paste (Ctrl/Cmd+V), or pick a PNG/JPG/WebP QR screenshot (decoded in RAM, never echoed)
+                {% endif %}
+              </div>
+            </div>
+            <div style="display:flex;gap:.4rem;align-items:center;">
+              <input id="totp_qr_file" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" style="display:none;" onchange="uploadTotpQr(this.files[0])">
+              <button type="button" class="btn-ghost" style="padding:.4rem .7rem;font-size:.8rem;" onclick="document.getElementById('totp_qr_file').click()">Upload QR</button>
+              <button id="qr-clear-btn" type="button" class="btn-ghost" style="padding:.4rem .6rem;font-size:.78rem;display:{{ 'inline-flex' if config.pending_totp_set else 'none' }};" onclick="clearTotpQr()">Clear</button>
+            </div>
+          </div>
+
+          <label for="watchdog_target">Watchdog Target (internal host or DNS record)</label>
+          <input id="watchdog_target" name="watchdog_target" type="text" placeholder="intranet.corp.local or 10.50.0.1" value="{{ config.watchdog_target }}">
+
+          <div class="actions">
+            <button type="submit" class="btn-primary">Save &amp; Reconnect</button>
+          </div>
+        </form>
+
+        <details>
+          <summary>Change Web UI Admin Password</summary>
+          <form id="pw-form" onsubmit="changePassword(event)" style="margin-top:.5rem;">
+            <div class="row2">
+              <div>
+                <label for="current_password">Current Password</label>
+                <input id="current_password" type="password" required>
+              </div>
+              <div>
+                <label for="new_password">New Password (min 10 chars)</label>
+                <input id="new_password" type="password" minlength="10" required>
+              </div>
+            </div>
+            <div class="actions">
+              <button type="submit" class="btn-ghost">Update Admin Password</button>
+            </div>
+          </form>
+        </details>
+      </section>
+    </div>
+
+    <section class="card">
+      <h2>
+        OpenConnect Log Tail (last 50 lines, scrubbed)
+        <button type="button" class="btn-ghost" style="padding:.3rem .65rem;font-size:.78rem;" onclick="refreshLogs()">Refresh Logs</button>
+      </h2>
+      <pre id="log-box" class="logs">Loading logs...</pre>
+    </section>
+  </div>
+
+  <script>
+    const CSRF_TOKEN = {{ csrf_token | tojson }};
+
+    function showBanner(msg, isErr) {
+      const el = document.getElementById("banner");
+      el.textContent = msg;
+      el.className = "banner " + (isErr ? "err" : "ok");
+    }
+
+    async function refreshStatus() {
+      try {
+        const res = await fetch("/api/status", { credentials: "same-origin" });
+        if (res.status === 401) { window.location = "/login"; return; }
+        const st = await res.json();
+        const pill = document.getElementById("tunnel-pill");
+        pill.textContent = st.tunnel_up ? "Tunnel UP" : "Tunnel DOWN";
+        pill.className = "pill " + (st.tunnel_up ? "up" : "down");
+
+        const ks = document.getElementById("ks-pill");
+        ks.textContent = "Kill Switch: " + (st.killswitch_active ? "Active" : "Inactive");
+        ks.className = "pill " + (st.killswitch_active ? "up" : "down");
+
+        document.getElementById("st-tunnel").textContent = (st.tunnel_up ? "UP" : "DOWN") + " (" + st.service_state + ")";
+        document.getElementById("st-uptime").textContent = st.uptime_human || "—";
+        document.getElementById("st-tunip").textContent = st.tunnel_ip ? (st.tunnel_ip + (st.tunnel_mtu ? " (MTU " + st.tunnel_mtu + ")" : "")) : "—";
+        document.getElementById("st-wd").textContent = st.watchdog_failures + " / 2";
+        const wgEl = document.getElementById("st-wg");
+        if (wgEl && st.wireguard_handshake) {
+          wgEl.textContent = st.wireguard_handshake.iso
+            ? (st.wireguard_handshake.iso + " (" + st.wireguard_handshake.ago + ")")
+            : st.wireguard_handshake.ago;
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    async function refreshLogs() {
+      try {
+        const res = await fetch("/api/logs", { credentials: "same-origin" });
+        if (res.status === 401) { window.location = "/login"; return; }
+        const data = await res.json();
+        const box = document.getElementById("log-box");
+        box.textContent = (data.lines || []).join("\n");
+        box.scrollTop = box.scrollHeight;
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    async function saveConfig(ev) {
+      ev.preventDefault();
+      const payload = {
+        server_uri: document.getElementById("server_uri").value,
+        auth_group: document.getElementById("auth_group").value,
+        server_cert_pin: document.getElementById("server_cert_pin").value,
+        username: document.getElementById("username").value,
+        password: document.getElementById("password").value,
+        totp_secret: document.getElementById("totp_secret").value,
+        watchdog_target: document.getElementById("watchdog_target").value
+      };
+      const res = await fetch("/api/config", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showBanner(data.detail || "Failed to save configuration.", true);
+        return;
+      }
+      document.getElementById("password").value = "";
+      document.getElementById("totp_secret").value = "";
+      document.getElementById("password").placeholder = "•••••••• (leave blank to keep)";
+      if (data.config && data.config.totp_secret_set) {
+        document.getElementById("totp_secret").placeholder = "•••••••• (leave blank to keep)";
+      }
+      resetQrUi();
+      showBanner(data.message || "Saved and reconnecting.", false);
+      refreshTotpCode();
+      setTimeout(() => { refreshStatus(); refreshLogs(); }, 1500);
+    }
+
+    let totpState = { available: false, code: null, remaining: 0, period: 30, source: null };
+
+    function renderTotpCode() {
+      const codeEl = document.getElementById("st-totp-code");
+      const metaEl = document.getElementById("st-totp-meta");
+      if (!totpState.available || !totpState.code) {
+        codeEl.textContent = "—";
+        metaEl.textContent = "Not configured";
+        return;
+      }
+      const c = String(totpState.code);
+      codeEl.textContent = c.length === 6 ? (c.slice(0, 3) + " " + c.slice(3)) : c;
+      const srcTag = totpState.source === "staged" ? " · staged QR" : "";
+      metaEl.textContent = totpState.remaining + "s" + srcTag;
+    }
+
+    async function refreshTotpCode() {
+      try {
+        const res = await fetch("/api/totp-code", { credentials: "same-origin" });
+        if (res.status === 401) { window.location = "/login"; return; }
+        totpState = await res.json();
+        renderTotpCode();
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    setInterval(() => {
+      if (!totpState.available) return;
+      totpState.remaining -= 1;
+      if (totpState.remaining <= 0) {
+        refreshTotpCode();
+      } else {
+        renderTotpCode();
+      }
+    }, 1000);
+
+    function resetQrUi() {
+      const st = document.getElementById("qr-status");
+      st.className = "";
+      st.textContent = "Drop, paste (Ctrl/Cmd+V), or pick a PNG/JPG/WebP QR screenshot (decoded in RAM, never echoed)";
+      document.getElementById("qr-clear-btn").style.display = "none";
+      document.getElementById("totp_qr_file").value = "";
+    }
+
+    async function uploadTotpQr(file) {
+      if (!file) return;
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await fetch("/api/totp-qr", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "X-CSRF-Token": CSRF_TOKEN },
+        body: fd
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showBanner(data.detail || "Failed to decode QR code.", true);
+        return;
+      }
+      const st = document.getElementById("qr-status");
+      st.className = "qr-status";
+      st.textContent = "✓ QR staged (" + (data.label || "TOTP secret") + ") — click Save & Reconnect";
+      document.getElementById("qr-clear-btn").style.display = "inline-flex";
+      document.getElementById("totp_secret").value = "";
+      document.getElementById("totp_secret").placeholder = "QR secret staged — click Save & Reconnect";
+      showBanner(data.message || "QR code decoded.", false);
+      refreshTotpCode();
+    }
+
+    async function clearTotpQr() {
+      await fetch("/api/totp-qr/clear", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "X-CSRF-Token": CSRF_TOKEN }
+      });
+      resetQrUi();
+      showBanner("Staged QR TOTP secret cleared.", false);
+      refreshTotpCode();
+    }
+
+    const qrDrop = document.getElementById("qr-drop");
+    qrDrop.addEventListener("dragover", (e) => { e.preventDefault(); qrDrop.classList.add("drag"); });
+    qrDrop.addEventListener("dragleave", () => qrDrop.classList.remove("drag"));
+    qrDrop.addEventListener("drop", (e) => {
+      e.preventDefault();
+      qrDrop.classList.remove("drag");
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
+        uploadTotpQr(e.dataTransfer.files[0]);
+      }
+    });
+    document.addEventListener("paste", (e) => {
+      const items = e.clipboardData && e.clipboardData.items;
+      if (!items) return;
+      for (const item of items) {
+        if (item.type && item.type.startsWith("image/")) {
+          const f = item.getAsFile();
+          if (f) { uploadTotpQr(f); break; }
+        }
+      }
+    });
+
+    async function disconnectVpn() {
+      const res = await fetch("/api/disconnect", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "X-CSRF-Token": CSRF_TOKEN }
+      });
+      const data = await res.json();
+      showBanner(data.message || "Disconnected.", !res.ok);
+      setTimeout(() => { refreshStatus(); refreshLogs(); }, 1000);
+    }
+
+    async function changePassword(ev) {
+      ev.preventDefault();
+      const res = await fetch("/api/password", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
+        body: JSON.stringify({
+          current_password: document.getElementById("current_password").value,
+          new_password: document.getElementById("new_password").value
+        })
+      });
+      const data = await res.json();
+      showBanner(data.message || data.detail || "Updated.", !res.ok);
+      if (res.ok) {
+        document.getElementById("current_password").value = "";
+        document.getElementById("new_password").value = "";
+      }
+    }
+
+    refreshStatus();
+    refreshTotpCode();
+    refreshLogs();
+    setInterval(refreshStatus, 10000);
+  </script>
+</body>
+</html>
+HTMLEOF
+
+  chmod 0644 "${APP_DIR}/crypto_store.py" "${APP_DIR}/vpn_runner.py" "${APP_DIR}/watchdog.py" \
+    "${APP_DIR}/webui.py" "${APP_DIR}/webui_server.py" \
+    "${APP_DIR}/templates/login.html" "${APP_DIR}/templates/index.html"
+  msg_ok "Installed Python application under ${APP_DIR}/."
+}
+
+install_systemd_units() {
+  msg_info "Installing systemd units..."
+
+  cat <<'EOF' >/etc/systemd/system/anyconnect-mgmt-route.service
+[Unit]
+Description=AnyConnect Gateway Management Policy Route (eth0)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/anyconnect-gw/mgmt-route.sh
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  cat <<'EOF' >/etc/systemd/system/anyconnect-vpn.service
+[Unit]
+Description=Cisco AnyConnect OpenConnect VPN Gateway Daemon
+After=network-online.target nftables.service anyconnect-mgmt-route.service
+Wants=network-online.target nftables.service anyconnect-mgmt-route.service
+ConditionPathExists=/etc/anyconnect-gw/config.enc
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+ExecStart=/opt/anyconnect-gw/venv/bin/python3 /opt/anyconnect-gw/vpn_runner.py
+ExecStopPost=/opt/anyconnect-gw/vpn-cleanup.sh
+Restart=always
+RestartSec=15
+TimeoutStopSec=15
+UMask=0077
+Environment=PYTHONUNBUFFERED=1
+Environment=LC_ALL=C.UTF-8
+Environment=LANG=C.UTF-8
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  cat <<'EOF' >/etc/systemd/system/anyconnect-watchdog.service
+[Unit]
+Description=AnyConnect VPN Tunnel Health Watchdog
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/anyconnect-gw/venv/bin/python3 /opt/anyconnect-gw/watchdog.py
+Environment=PYTHONUNBUFFERED=1
+Environment=LC_ALL=C.UTF-8
+Environment=LANG=C.UTF-8
+EOF
+
+  cat <<'EOF' >/etc/systemd/system/anyconnect-watchdog.timer
+[Unit]
+Description=Run AnyConnect VPN Watchdog every 60 seconds
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=anyconnect-watchdog.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  cat <<'EOF' >/etc/systemd/system/anyconnect-webui.service
+[Unit]
+Description=AnyConnect VPN Gateway Configuration Web UI
+After=network-online.target nftables.service anyconnect-mgmt-route.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/anyconnect-gw
+ExecStart=/opt/anyconnect-gw/venv/bin/python3 /opt/anyconnect-gw/webui_server.py
+Restart=on-failure
+RestartSec=5
+UMask=0077
+Environment=PYTHONUNBUFFERED=1
+Environment=LC_ALL=C.UTF-8
+Environment=LANG=C.UTF-8
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  systemctl daemon-reload
+  msg_ok "Installed systemd units."
+}
+
+install_update_command() {
+  msg_info "Installing /usr/bin/update command..."
+  cat <<'EOF' >/usr/bin/update
+#!/usr/bin/env bash
+# Update OS packages, OpenConnect, and AnyConnect-GW Web UI without touching /etc/anyconnect-gw/
+set -euo pipefail
+
+[[ "$(id -u)" -eq 0 ]] || { echo "Error: update must be run as root." >&2; exit 1; }
+[[ -d /etc/anyconnect-gw ]] || { echo "Error: /etc/anyconnect-gw not found." >&2; exit 1; }
+
+EGRESS_MODE="wireguard"
+if [[ -f /etc/anyconnect-gw/mode.env ]]; then
+  # shellcheck disable=SC1091
+  source /etc/anyconnect-gw/mode.env
+fi
+
+echo "Updating OS packages and OpenConnect (preserving /etc/anyconnect-gw/)..."
+export DEBIAN_FRONTEND=noninteractive
+export LC_ALL=C.UTF-8 LANG=C.UTF-8
+apt-get update -qq
+apt-get upgrade -y -qq
+
+pkgs=(openconnect vpnc-scripts nftables dnsmasq python3 python3-venv openssl curl libzbar0)
+if [[ "${EGRESS_MODE}" == "wireguard" ]]; then
+  pkgs+=(wireguard-tools)
+fi
+apt-get install -y -qq --only-upgrade "${pkgs[@]}" 2>/dev/null || apt-get install -y -qq "${pkgs[@]}"
+apt-get autoremove -y -qq
+
+if [[ -x /opt/anyconnect-gw/venv/bin/pip ]] && [[ -f /opt/anyconnect-gw/requirements.txt ]]; then
+  echo "Updating Web UI Python dependencies..."
+  /opt/anyconnect-gw/venv/bin/pip install --quiet --upgrade --no-cache-dir -r /opt/anyconnect-gw/requirements.txt
+fi
+
+systemctl daemon-reload
+if systemctl is-enabled --quiet anyconnect-webui.service 2>/dev/null; then
+  systemctl restart anyconnect-webui.service
+fi
+
+echo "Update complete. Configuration in /etc/anyconnect-gw/ was preserved."
+EOF
+  chmod 0755 /usr/bin/update
+  msg_ok "Installed /usr/bin/update."
+}
+
+enable_and_start_services() {
+  msg_info "Enabling and starting services..."
+
+  systemctl enable nftables.service
+  systemctl restart nftables.service
+  systemctl enable --now anyconnect-mgmt-route.service
+
+  if [[ "${EGRESS_MODE}" == "wireguard" ]]; then
+    systemctl enable --now wg-quick@wg0.service
+  fi
+
+  systemctl enable dnsmasq.service
+  systemctl restart dnsmasq.service
+
+  systemctl enable anyconnect-vpn.service
+  systemctl start anyconnect-vpn.service || true
+
+  systemctl enable --now anyconnect-watchdog.timer
+  systemctl enable --now anyconnect-webui.service
+
+  msg_ok "All services enabled and started."
+}
+
+main() {
+  [[ "$(id -u)" -eq 0 ]] || die "Guest installer must be run as root."
+  detect_network_defaults
+
+  if [[ "${UPDATE_APP_ONLY}" == "1" ]]; then
+    write_helper_scripts
+    write_python_application
+    install_systemd_units
+    install_update_command
+    systemctl restart anyconnect-webui.service
+    msg_ok "Application files refreshed without modifying /etc/anyconnect-gw/."
+    exit 0
+  fi
+
+  configure_sysctl
+  install_packages
+  prepare_directories
+  generate_crypto_and_tls
+  setup_python_venv
+  initialize_admin_password
+
+  if [[ "${EGRESS_MODE}" == "wireguard" ]]; then
+    configure_wireguard_mode
+  else
+    configure_vlan_mode
+  fi
+
+  configure_nftables
+  write_helper_scripts
+  write_python_application
+  install_systemd_units
+  install_update_command
+  enable_and_start_services
+
+  if [[ "${CT_PROVISIONER}" != "1" ]] && [[ -f "${RUNTIME_DIR}/.initial-password" ]]; then
+    local pw
+    pw="$(cat "${RUNTIME_DIR}/.initial-password")"
+    rm -f "${RUNTIME_DIR}/.initial-password"
+    msg_ok "HTTPS Web UI: https://${CT_IP}:8443 | Initial Admin Password: ${pw}"
+  fi
+
+  msg_ok "AnyConnect-GW guest installation finished successfully."
+}
+
+main "$@"

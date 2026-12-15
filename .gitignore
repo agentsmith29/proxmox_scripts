@@ -1,0 +1,19 @@
+# Secrets, certificates, keys, and local runtime artifacts
+.env
+.env.*
+*.key
+*.pem
+*.crt
+*.enc
+*wireguard*.conf
+admin.json
+config.json
+mode.env
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
+.venv/
+venv/
