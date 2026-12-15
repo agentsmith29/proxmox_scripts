@@ -34,17 +34,16 @@ Designed to feed a **UniFi Dream Machine Pro (UDM Pro)** over a single Ethernet 
 
 ## Quick Start (Proxmox VE Host)
 
-Run the repository's single unified setup script on your Proxmox VE 8.x/9.x host shell and select **`anyconnect-gw`**:
+Run the single setup script on your Proxmox VE 8.x/9.x host shell:
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/agentsmith29/proxmox_scripts/main/setup.sh)"
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/agentsmith29/proxmox_scripts/main/anyconnect-gw/setup.sh)"
 ```
 
 ### Non-Interactive / Automated Provisioning
 
 ```bash
-# Direct invocation via unified setup.sh
-curl -fsSL https://raw.githubusercontent.com/agentsmith29/proxmox_scripts/main/setup.sh | bash -s -- anyconnect-gw \
+curl -fsSL https://raw.githubusercontent.com/agentsmith29/proxmox_scripts/main/anyconnect-gw/setup.sh | bash -s -- \
   --non-interactive \
   --ctid 210 \
   --hostname anyconnect-gw \
@@ -92,5 +91,6 @@ curl -fsSL https://raw.githubusercontent.com/agentsmith29/proxmox_scripts/main/s
 
 ## Files
 
+- `setup.sh` — Single-command Proxmox VE entry point (fetches `ct/` and `install/` at pinned commit SHA or runs locally).
 - `ct/anyconnect-gw.sh` — Proxmox VE host provisioning script (`whiptail` Default/Advanced wizard, CLI flags, `/dev/net/tun` passthrough, `update_script()`).
 - `install/anyconnect-gw-install.sh` — Debian 12/13 guest installer (OpenConnect runner, watchdog, `nftables` kill switch, WireGuard/VLAN networking, `dnsmasq`, FastAPI HTTPS Web UI, `/usr/bin/update`).
