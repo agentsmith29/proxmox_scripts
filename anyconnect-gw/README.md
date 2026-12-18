@@ -12,10 +12,11 @@ Designed to feed a **UniFi Dream Machine Pro (UDM Pro)** over a single Ethernet 
 - **Two Egress Modes:**
   - **`wireguard` (default):** Single NIC (`eth0`), kernel `wg0` (`10.66.66.1/24`, UDP `51820`, `MTU = 1280`), ready-to-import `udm-wireguard.conf` (`10.66.66.2/32`), and `dnsmasq` on `10.66.66.1` forwarding exclusively to OpenConnect's corporate DNS servers while connected.
   - **`vlan`:** Adds `eth1` on a user-supplied VLAN tag (`10.0.<VLAN>.1/24`) with `dnsmasq` serving DHCP (`.100–.200`) and corporate DNS.
-- **Automated 12-Hour TOTP Reconnection & Watchdog:**
+- **Automated 12-Hour TOTP Reconnection, Watchdog & Hard Circuit Breakers:**
   - `anyconnect-vpn.service` decrypts credentials strictly in memory and passes the Base32 TOTP secret to `openconnect --protocol=anyconnect --token-mode=totp` via an anonymous in-memory file descriptor (`memfd`), with zero credentials in `ps` or on disk.
   - Automatic recovery after abrupt process death (`SIGKILL` / hung 12h session): `ExecStopPost` clears upstream DNS immediately (preventing DNS leaks) and restores the `eth0` default route so OpenConnect reconnects cleanly.
-  - `anyconnect-watchdog.timer` runs every 60s, checking `tun0` presence plus a user-configurable internal DNS/ICMP target directly over `tun0`; restarts `anyconnect-vpn.service` after 2 consecutive failures.
+  - **Strict 1-Hour / 9-Retry & Auth Circuit Breakers:** Retries follow the exact finite schedule `30s → 60s → 2m → 5m → 10m → 15m → 30m → 45m → 60m` (9 retries max over 1 hour; 20s handshake timeout; 3 consecutive hard auth failures trip immediately). When tripped, the breaker persists `/etc/anyconnect-gw/breaker-halted.json`, stops and disables `anyconnect-watchdog.timer`, and stops `anyconnect-vpn.service` (`RestartPreventExitStatus=42`) — no further retry can fire until you manually click **Connect / Manual Reconnect** in the Web UI.
+  - `anyconnect-watchdog.timer` runs every 60s on live sessions only (never interrupts backoff or restarts halted/disconnected services), verifying `tun0` plus a user-configurable internal DNS/ICMP target directly over `tun0`.
 - **Strict `nftables` Kill Switch:**
   - Default `drop` on `input` and `forward`.
   - Allows `8443/tcp` (Web UI) and `51820/udp` (WireGuard) strictly on `eth0`; DNS (`53/tcp,udp`) strictly on `wg0` (or `eth1`).
@@ -27,7 +28,7 @@ Designed to feed a **UniFi Dream Machine Pro (UDM Pro)** over a single Ethernet 
   - Argon2id admin password hashing, `HttpOnly; Secure; SameSite=strict` session cookies, CSRF protection, and login rate limiting.
   - AES-256-GCM encrypted config storage (`/etc/anyconnect-gw/config.enc`, `0600`); saved passwords and TOTP secrets are never echoed back into HTML or API responses.
   - **Upload TOTP QR Code** (file picker, drag-and-drop, or clipboard paste; decoded in RAM with light/dark-mode & `otpauth://` / `otpauth-migration://` support) + **live 6-digit RFC 6238 TOTP code preview** with 30s countdown.
-  - Live tunnel status panel, **Save & Reconnect**, **Disconnect**, **Download `udm-wireguard.conf`**, and a scrubbed 50-line `journalctl -u anyconnect-vpn` log tail.
+  - Live tunnel status panel (`Connected`, `Connecting`, `Retrying X/9`, `Disconnected`, `HALTED — Circuit Breaker`), dynamic **Connect / Reconnect / Disconnect** buttons, **Save & Connect/Reconnect**, **Download `udm-wireguard.conf`**, and a scrubbed 50-line `journalctl -u anyconnect-vpn` log tail.
 - **Safe In-Place Updates:** Run `update` inside the container to upgrade OS packages, `openconnect`, and Python dependencies without ever modifying `/etc/anyconnect-gw/`.
 
 ---

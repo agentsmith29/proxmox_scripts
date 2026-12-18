@@ -448,6 +448,7 @@ set -euo pipefail
 
 DNS_FILE="/run/anyconnect-gw-dns.conf"
 CONNECTED_AT_FILE="/run/anyconnect-gw/connected-at"
+RETRY_STATE_FILE="/run/anyconnect-gw/retry-state.json"
 SAVED_DNS="${INTERNAL_IP4_DNS:-}"
 
 # Prevent vpnc-script from overwriting container /etc/resolv.conf
@@ -479,6 +480,7 @@ case "${reason:-}" in
     reload_dnsmasq
     date +%s >"${CONNECTED_AT_FILE}"
     chmod 0600 "${CONNECTED_AT_FILE}"
+    rm -f "${RETRY_STATE_FILE}"
     /opt/anyconnect-gw/mgmt-route.sh || true
     ;;
   disconnect)
@@ -555,6 +557,10 @@ CONFIG_ENC_PATH = CONFIG_DIR / "config.enc"
 ADMIN_JSON_PATH = CONFIG_DIR / "admin.json"
 MODE_ENV_PATH = CONFIG_DIR / "mode.env"
 UDM_WG_CONF_PATH = CONFIG_DIR / "udm-wireguard.conf"
+BREAKER_HALTED_PATH = CONFIG_DIR / "breaker-halted.json"
+MANUAL_DISCONNECT_PATH = CONFIG_DIR / "manual-disconnect"
+LEGACY_MANUAL_DISCONNECT_PATH = RUNTIME_DIR / "manual-disconnect"
+RETRY_STATE_PATH = RUNTIME_DIR / "retry-state.json"
 DNS_UPSTREAM_PATH = Path("/run/anyconnect-gw-dns.conf")
 
 _PH = PasswordHasher()
@@ -896,23 +902,52 @@ def scrub_log_text(text: str, config: dict[str, Any] | None = None) -> str:
 PYEOF
 
   cat <<'PYEOF' >"${APP_DIR}/vpn_runner.py"
-"""OpenConnect VPN runner with in-memory credential decryption and bounded backoff."""
+"""OpenConnect VPN runner with in-memory credentials and strict 1h/9-retry + auth circuit breakers."""
 
 from __future__ import annotations
 
+import collections
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
+from typing import Any
 
-from crypto_store import RUNTIME_DIR, decrypt_config, load_mode_env, normalize_base32_totp
+from crypto_store import (
+    BREAKER_HALTED_PATH,
+    DNS_UPSTREAM_PATH,
+    LEGACY_MANUAL_DISCONNECT_PATH,
+    MANUAL_DISCONNECT_PATH,
+    RETRY_STATE_PATH,
+    RUNTIME_DIR,
+    decrypt_config,
+    load_mode_env,
+    normalize_base32_totp,
+)
 
-BACKOFF_PATH = RUNTIME_DIR / "backoff.json"
-MANUAL_DISCONNECT_PATH = RUNTIME_DIR / "manual-disconnect"
+# Cumulative retry offsets from initial failure:
+# 30s -> 60s -> 2m -> 5m -> 10m -> 15m -> 30m -> 45m -> 60m
+# Exactly 9 retries within a 1-hour (3600s) retry budget, then hard halt everything.
+RETRY_OFFSETS_SEC: tuple[int, ...] = (30, 60, 120, 300, 600, 900, 1800, 2700, 3600)
+MAX_RETRIES = len(RETRY_OFFSETS_SEC)
+MAX_AUTH_FAILURES = 3
+CONNECT_HANDSHAKE_TIMEOUT_SEC = 20.0
+BREAKER_EXIT_CODE = 42
+
+CONNECTED_AT_PATH = RUNTIME_DIR / "connected-at"
+FAIL_COUNT_PATH = RUNTIME_DIR / "watchdog-failures"
+
+_AUTH_FAIL_RE = re.compile(
+    r"(?i)(login failed|login error|authentication failed|failed to obtain webvpn cookie|"
+    r"user input required in non-interactive mode|invalid username or password)"
+)
+_CERT_FAIL_RE = re.compile(r"(?i)(server certificate verify failed|ssl connection failure|certificate expired)")
 
 _shutdown_requested = False
 _child_proc: subprocess.Popen[bytes] | None = None
@@ -928,26 +963,102 @@ def _handle_signal(signum: int, _frame: object) -> None:
             pass
 
 
-def _read_backoff() -> dict[str, float | int]:
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        if BACKOFF_PATH.exists():
-            return json.loads(BACKOFF_PATH.read_text(encoding="utf-8"))
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _read_retry_state() -> dict[str, Any]:
+    try:
+        if RETRY_STATE_PATH.exists():
+            return json.loads(RETRY_STATE_PATH.read_text(encoding="utf-8"))
     except Exception:
         pass
-    return {"failures": 0, "last_exit": 0.0}
+    return {}
 
 
-def _write_backoff(failures: int, last_exit: float) -> None:
-    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(BACKOFF_PATH), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump({"failures": failures, "last_exit": last_exit}, fh)
+def _write_retry_state(
+    phase: str,
+    first_failure_ts: float,
+    retry_index: int,
+    auth_failures: int,
+    next_retry_at: float,
+    last_error: str,
+) -> None:
+    _atomic_write_json(
+        RETRY_STATE_PATH,
+        {
+            "phase": phase,
+            "first_failure_ts": first_failure_ts,
+            "retry_index": retry_index,
+            "max_retries": MAX_RETRIES,
+            "auth_failures": auth_failures,
+            "next_retry_at": next_retry_at,
+            "last_error": last_error,
+            "updated_at": time.time(),
+        },
+    )
 
 
-def _interruptible_sleep(seconds: int) -> None:
-    deadline = time.monotonic() + seconds
-    while not _shutdown_requested and time.monotonic() < deadline:
-        time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+def _is_manually_disconnected() -> bool:
+    return MANUAL_DISCONNECT_PATH.exists() or LEGACY_MANUAL_DISCONNECT_PATH.exists()
+
+
+def _stop_watchdog_completely() -> None:
+    subprocess.run(
+        ["systemctl", "disable", "--now", "--no-block", "anyconnect-watchdog.timer"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    subprocess.run(
+        ["systemctl", "stop", "--no-block", "anyconnect-watchdog.service"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+
+
+def _trip_circuit_breaker(reason: str, retries_attempted: int, auth_failures: int) -> int:
+    """Persist breaker halt state, stop watchdog completely, and exit with BREAKER_EXIT_CODE."""
+    print(f"CIRCUIT BREAKER TRIPPED: {reason}", file=sys.stderr, flush=True)
+    _atomic_write_json(
+        BREAKER_HALTED_PATH,
+        {
+            "halted_at": time.time(),
+            "reason": reason,
+            "retries_attempted": retries_attempted,
+            "max_retries": MAX_RETRIES,
+            "auth_failures": auth_failures,
+        },
+    )
+    RETRY_STATE_PATH.unlink(missing_ok=True)
+    FAIL_COUNT_PATH.unlink(missing_ok=True)
+    _stop_watchdog_completely()
+    return BREAKER_EXIT_CODE
+
+
+def _interruptible_sleep_until(target_ts: float) -> bool:
+    """Sleep until wall-clock target_ts; returns False if interrupted by shutdown signal or manual disconnect."""
+    while not _shutdown_requested:
+        if _is_manually_disconnected() or BREAKER_HALTED_PATH.exists():
+            return False
+        remaining = target_ts - time.time()
+        if remaining <= 0:
+            return True
+        time.sleep(min(0.5, remaining))
+    return False
 
 
 def _create_secret_memfd(config_text: str) -> int:
@@ -983,21 +1094,35 @@ def _ensure_eth0_default_route() -> None:
         pass
 
 
-def main() -> int:
-    global _child_proc
-    signal.signal(signal.SIGTERM, _handle_signal)
-    signal.signal(signal.SIGINT, _handle_signal)
-
-    if MANUAL_DISCONNECT_PATH.exists():
-        print("Manual disconnect flag is set; exiting cleanly.", flush=True)
-        return 0
-
+def _clear_dns_and_restore_route() -> None:
+    try:
+        DNS_UPSTREAM_PATH.write_text("", encoding="utf-8")
+        os.chmod(DNS_UPSTREAM_PATH, 0o644)
+        CONNECTED_AT_PATH.unlink(missing_ok=True)
+        subprocess.run(
+            ["systemctl", "kill", "-s", "HUP", "dnsmasq.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except Exception:
+        pass
     _ensure_eth0_default_route()
 
-    cfg = decrypt_config()
-    if not cfg:
-        print("VPN is not configured yet (/etc/anyconnect-gw/config.enc missing).", flush=True)
-        return 0
+
+def _tun0_connected_since(attempt_start_wall: float) -> bool:
+    if not CONNECTED_AT_PATH.exists() or not Path("/sys/class/net/tun0").exists():
+        return False
+    try:
+        ts = float(CONNECTED_AT_PATH.read_text(encoding="utf-8").strip())
+        return ts >= (attempt_start_wall - 1.0)
+    except Exception:
+        return False
+
+
+def _run_openconnect_attempt(cfg: dict[str, Any], attempt_label: str) -> tuple[int, bool, bool, str]:
+    """Run one OpenConnect session. Returns (rc, ever_connected, is_auth_failure, error_summary)."""
+    global _child_proc
 
     server_uri = (cfg.get("server_uri") or "").strip()
     username = (cfg.get("username") or "").strip()
@@ -1005,20 +1130,6 @@ def main() -> int:
     totp_raw = (cfg.get("totp_secret") or "").strip()
     auth_group = (cfg.get("auth_group") or "").strip()
     server_cert_pin = (cfg.get("server_cert_pin") or "").strip()
-
-    if not server_uri or not username or not password:
-        print("Incomplete VPN configuration (server_uri, username, password required).", file=sys.stderr, flush=True)
-        return 1
-
-    # Bounded restart backoff for consecutive rapid failures (0s, 15s, 30s, 60s, max 105s + systemd 15s = 120s cap)
-    backoff_state = _read_backoff()
-    failures = int(backoff_state.get("failures", 0))
-    if failures > 0:
-        extra_delay = min(105, 15 * (2 ** (failures - 1)))
-        print(f"Applying bounded restart backoff ({extra_delay}s extra delay after {failures} consecutive failure(s))...", flush=True)
-        _interruptible_sleep(extra_delay)
-        if _shutdown_requested:
-            return 0
 
     openconnect_bin = shutil.which("openconnect") or "/usr/sbin/openconnect"
     cmd = [
@@ -1034,7 +1145,6 @@ def main() -> int:
 
     pass_fds: tuple[int, ...] = ()
     cfg_fd: int | None = None
-
     if totp_raw:
         totp_clean = normalize_base32_totp(totp_raw)
         cfg_fd = _create_secret_memfd(f"token-secret=base32:{totp_clean}\n")
@@ -1045,22 +1155,49 @@ def main() -> int:
         cmd.extend(["--authgroup", auth_group])
     if server_cert_pin:
         cmd.extend(["--servercert", server_cert_pin])
-
     cmd.append(server_uri)
 
-    start_ts = time.monotonic()
-    print(f"Starting OpenConnect session to {server_uri} (user={username}, totp={'enabled' if totp_raw else 'disabled'})...", flush=True)
+    print(
+        f"Starting OpenConnect ({attempt_label}) to {server_uri} "
+        f"(user={username}, totp={'enabled' if totp_raw else 'disabled'})...",
+        flush=True,
+    )
 
+    attempt_wall = time.time()
+    attempt_mono = time.monotonic()
+    recent_lines: collections.deque[str] = collections.deque(maxlen=60)
+    ever_connected = False
+    timed_out = False
+
+    def _stream_reader(pipe: Any) -> None:
+        try:
+            for raw_line in iter(pipe.readline, b""):
+                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                recent_lines.append(line)
+                print(line, flush=True)
+        except Exception:
+            pass
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+    reader_thread: threading.Thread | None = None
     try:
         _child_proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             pass_fds=pass_fds,
         )
-        # Immediately close parent copy of secret memfd once child has inherited it
         if cfg_fd is not None:
             os.close(cfg_fd)
             cfg_fd = None
+
+        reader_thread = threading.Thread(target=_stream_reader, args=(_child_proc.stdout,), daemon=True)
+        reader_thread.start()
 
         assert _child_proc.stdin is not None
         try:
@@ -1071,31 +1208,180 @@ def main() -> int:
         finally:
             _child_proc.stdin.close()
 
-        rc = _child_proc.wait()
+        while True:
+            rc = _child_proc.poll()
+            if not ever_connected and _tun0_connected_since(attempt_wall):
+                ever_connected = True
+                _write_retry_state("connected", 0.0, 0, 0, 0.0, "")
+            if rc is not None:
+                break
+            if _shutdown_requested:
+                try:
+                    _child_proc.send_signal(signal.SIGTERM)
+                except OSError:
+                    pass
+                break
+            if not ever_connected and (time.monotonic() - attempt_mono) >= CONNECT_HANDSHAKE_TIMEOUT_SEC:
+                timed_out = True
+                print(
+                    f"OpenConnect handshake timed out after {int(CONNECT_HANDSHAKE_TIMEOUT_SEC)}s; terminating attempt.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                try:
+                    _child_proc.terminate()
+                except OSError:
+                    pass
+                try:
+                    _child_proc.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    try:
+                        _child_proc.kill()
+                    except OSError:
+                        pass
+                break
+            time.sleep(0.5)
+
+        rc = _child_proc.wait(timeout=10)
     finally:
         if cfg_fd is not None:
             try:
                 os.close(cfg_fd)
             except OSError:
                 pass
+        if reader_thread is not None:
+            reader_thread.join(timeout=2)
         _child_proc = None
 
-    elapsed = time.monotonic() - start_ts
-    if _shutdown_requested:
-        _write_backoff(0, time.time())
-        print("OpenConnect terminated cleanly on signal.", flush=True)
-        return 0
-
-    if elapsed >= 60.0:
-        # Session was healthy (e.g., 12-hour corporate timeout) -> immediate fast reconnect
-        _write_backoff(0, time.time())
-        print(f"OpenConnect exited after {int(elapsed)}s (rc={rc}); resetting backoff for reconnect.", flush=True)
+    joined = "\n".join(recent_lines)
+    is_auth_fail = (not ever_connected) and bool(_AUTH_FAIL_RE.search(joined))
+    if timed_out:
+        summary = f"Connection handshake timed out ({int(CONNECT_HANDSHAKE_TIMEOUT_SEC)}s)"
+    elif is_auth_fail:
+        summary = "Authentication failed (Login failed / invalid credentials or 2FA)"
+    elif _CERT_FAIL_RE.search(joined):
+        summary = "TLS certificate verification failed"
     else:
-        next_failures = min(failures + 1, 6)
-        _write_backoff(next_failures, time.time())
-        print(f"OpenConnect exited prematurely after {int(elapsed)}s (rc={rc}); failure count={next_failures}.", file=sys.stderr, flush=True)
+        summary = f"OpenConnect exited (rc={rc})"
+    return rc, ever_connected, is_auth_fail, summary
 
-    return rc if rc != 0 else 1
+
+def main() -> int:
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    if _is_manually_disconnected():
+        _stop_watchdog_completely()
+        print("Manual disconnect is active; staying stopped until user reconnects.", flush=True)
+        return BREAKER_EXIT_CODE
+
+    if BREAKER_HALTED_PATH.exists():
+        _stop_watchdog_completely()
+        print("Circuit breaker is halted; manual reconnect required via Web UI.", file=sys.stderr, flush=True)
+        return BREAKER_EXIT_CODE
+
+    _ensure_eth0_default_route()
+
+    cfg = decrypt_config()
+    if not cfg:
+        print("VPN is not configured yet (/etc/anyconnect-gw/config.enc missing).", flush=True)
+        return BREAKER_EXIT_CODE
+
+    if not (cfg.get("server_uri") or "").strip() or not (cfg.get("username") or "").strip() or not (cfg.get("password") or ""):
+        return _trip_circuit_breaker("Incomplete VPN configuration (server URI, username, password required).", 0, 0)
+
+    # Restore persisted retry progress if restarted mid-window (never reset by watchdog)
+    saved = _read_retry_state()
+    first_failure_ts = float(saved.get("first_failure_ts", 0.0) or 0.0)
+    retry_index = int(saved.get("retry_index", 0) or 0)
+    auth_failures = int(saved.get("auth_failures", 0) or 0)
+    next_retry_at = float(saved.get("next_retry_at", 0.0) or 0.0)
+
+    if retry_index >= MAX_RETRIES and next_retry_at <= 0.0 and first_failure_ts > 0.0:
+        return _trip_circuit_breaker(
+            f"Halted: retry budget ({MAX_RETRIES}/{MAX_RETRIES} over 60m) already exhausted.",
+            MAX_RETRIES,
+            auth_failures,
+        )
+
+    if next_retry_at > time.time() and retry_index > 0:
+        print(
+            f"Resuming retry backoff ({retry_index}/{MAX_RETRIES}) for {int(next_retry_at - time.time())}s...",
+            flush=True,
+        )
+        if not _interruptible_sleep_until(next_retry_at):
+            return 0
+
+    while not _shutdown_requested:
+        if _is_manually_disconnected() or BREAKER_HALTED_PATH.exists():
+            _stop_watchdog_completely()
+            return BREAKER_EXIT_CODE
+
+        attempt_label = "initial session" if retry_index == 0 else f"retry {retry_index}/{MAX_RETRIES}"
+        _write_retry_state("connecting", first_failure_ts, retry_index, auth_failures, 0.0, "")
+
+        rc, ever_connected, is_auth_fail, summary = _run_openconnect_attempt(cfg, attempt_label)
+
+        if _shutdown_requested or _is_manually_disconnected():
+            _clear_dns_and_restore_route()
+            RETRY_STATE_PATH.unlink(missing_ok=True)
+            print("OpenConnect stopped cleanly.", flush=True)
+            return 0
+
+        _clear_dns_and_restore_route()
+        now = time.time()
+
+        if ever_connected:
+            # A previously healthy tunnel ended (e.g., 12h/14h corporate expiry) -> fresh 1h / 9-retry budget
+            first_failure_ts = now
+            retry_index = 0
+            auth_failures = 0
+            print(f"Live VPN session ended ({summary}); starting fresh 1h/9-retry schedule.", flush=True)
+        else:
+            if first_failure_ts <= 0.0:
+                first_failure_ts = now
+            if is_auth_fail:
+                auth_failures += 1
+                print(
+                    f"Authentication failure ({auth_failures}/{MAX_AUTH_FAILURES}): {summary}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                if auth_failures >= MAX_AUTH_FAILURES:
+                    return _trip_circuit_breaker(
+                        f"Halted after {auth_failures} consecutive authentication failures ({summary}). "
+                        "VPN service and watchdog stopped. Fix credentials/settings and reconnect manually.",
+                        retry_index,
+                        auth_failures,
+                    )
+
+        if retry_index >= MAX_RETRIES:
+            return _trip_circuit_breaker(
+                f"Halted after {MAX_RETRIES} retries over 60 minutes (30s→60s→2m→5m→10m→15m→30m→45m→60m; "
+                f"last error: {summary}). VPN service and watchdog stopped. Only manual reconnect can retry.",
+                MAX_RETRIES,
+                auth_failures,
+            )
+
+        offset_sec = RETRY_OFFSETS_SEC[retry_index]
+        target_ts = first_failure_ts + offset_sec
+        if target_ts < now + 5.0:
+            target_ts = now + 5.0
+
+        retry_index += 1
+        wait_sec = max(1, int(round(target_ts - now)))
+        print(
+            f"Scheduling retry {retry_index}/{MAX_RETRIES} in {wait_sec}s "
+            f"(+{offset_sec}s mark of 60m budget; last error: {summary}).",
+            file=sys.stderr,
+            flush=True,
+        )
+        _write_retry_state("backing_off", first_failure_ts, retry_index, auth_failures, target_ts, summary)
+
+        if not _interruptible_sleep_until(target_ts):
+            return 0
+
+    return 0
 
 
 if __name__ == "__main__":
@@ -1103,11 +1389,16 @@ if __name__ == "__main__":
 PYEOF
 
   cat <<'PYEOF' >"${APP_DIR}/watchdog.py"
-"""AnyConnect VPN tunnel health watchdog (runs every 60s via systemd timer)."""
+"""AnyConnect VPN tunnel health watchdog (runs every 60s via systemd timer).
+
+Only intervenes on a genuinely hung live tunnel; NEVER resets retry backoff
+and immediately exits when manually disconnected or halted by the circuit breaker.
+"""
 
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import random
 import socket
@@ -1116,11 +1407,18 @@ import subprocess
 import sys
 from pathlib import Path
 
-from crypto_store import CONFIG_ENC_PATH, DNS_UPSTREAM_PATH, RUNTIME_DIR, decrypt_config
+from crypto_store import (
+    BREAKER_HALTED_PATH,
+    CONFIG_ENC_PATH,
+    DNS_UPSTREAM_PATH,
+    LEGACY_MANUAL_DISCONNECT_PATH,
+    MANUAL_DISCONNECT_PATH,
+    RETRY_STATE_PATH,
+    RUNTIME_DIR,
+    decrypt_config,
+)
 
 FAIL_COUNT_PATH = RUNTIME_DIR / "watchdog-failures"
-MANUAL_DISCONNECT_PATH = RUNTIME_DIR / "manual-disconnect"
-BACKOFF_PATH = RUNTIME_DIR / "backoff.json"
 
 
 def _read_failures() -> int:
@@ -1236,11 +1534,47 @@ def _check_target(target: str) -> tuple[bool, str]:
     return False, f"Watchdog target '{target}' failed live DNS/ICMP verification over tun0"
 
 
+def _service_is_active(unit: str) -> bool:
+    res = subprocess.run(
+        ["systemctl", "is-active", "--quiet", unit],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return res.returncode == 0
+
+
+def _runner_in_retry_phase() -> bool:
+    try:
+        if RETRY_STATE_PATH.exists():
+            st = json.loads(RETRY_STATE_PATH.read_text(encoding="utf-8"))
+            return st.get("phase") in ("connecting", "backing_off")
+    except Exception:
+        pass
+    return False
+
+
 def main() -> int:
     if not CONFIG_ENC_PATH.exists():
         _write_failures(0)
         return 0
-    if MANUAL_DISCONNECT_PATH.exists():
+
+    if BREAKER_HALTED_PATH.exists():
+        _write_failures(0)
+        subprocess.run(
+            ["systemctl", "disable", "--now", "--no-block", "anyconnect-watchdog.timer"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        return 0
+
+    if MANUAL_DISCONNECT_PATH.exists() or LEGACY_MANUAL_DISCONNECT_PATH.exists():
+        _write_failures(0)
+        return 0
+
+    # Never interrupt vpn_runner.py while it is executing its 1h / 9-retry backoff schedule
+    if _service_is_active("anyconnect-vpn.service") and _runner_in_retry_phase():
         _write_failures(0)
         return 0
 
@@ -1268,10 +1602,12 @@ def main() -> int:
     print(f"Watchdog check failed ({failures}/2): {reason}", file=sys.stderr, flush=True)
 
     if failures >= 2:
-        print("Two consecutive watchdog checks failed; restarting anyconnect-vpn.service...", file=sys.stderr, flush=True)
+        # Re-check breaker/manual flags before restarting; NEVER wipe retry-state.json!
+        if BREAKER_HALTED_PATH.exists() or MANUAL_DISCONNECT_PATH.exists() or LEGACY_MANUAL_DISCONNECT_PATH.exists():
+            _write_failures(0)
+            return 0
+        print("Two consecutive watchdog checks failed on live tunnel; restarting anyconnect-vpn.service...", file=sys.stderr, flush=True)
         _write_failures(0)
-        BACKOFF_PATH.unlink(missing_ok=True)
-        subprocess.run(["systemctl", "reset-failed", "anyconnect-vpn.service"], check=False)
         subprocess.run(["systemctl", "restart", "anyconnect-vpn.service"], check=False)
 
     return 0
@@ -1287,6 +1623,8 @@ PYEOF
 from __future__ import annotations
 
 import hmac
+import json
+import os
 import re
 import secrets
 import subprocess
@@ -1301,6 +1639,11 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.templating import Jinja2Templates
 
 from crypto_store import (
+    BREAKER_HALTED_PATH,
+    CONFIG_ENC_PATH,
+    LEGACY_MANUAL_DISCONNECT_PATH,
+    MANUAL_DISCONNECT_PATH,
+    RETRY_STATE_PATH,
     RUNTIME_DIR,
     UDM_WG_CONF_PATH,
     decode_totp_qr_bytes,
@@ -1321,7 +1664,6 @@ SESSION_TTL_SECONDS = 12 * 3600
 LOGIN_WINDOW_SECONDS = 300
 LOGIN_MAX_ATTEMPTS = 10
 
-MANUAL_DISCONNECT_PATH = RUNTIME_DIR / "manual-disconnect"
 CONNECTED_AT_PATH = RUNTIME_DIR / "connected-at"
 BACKOFF_PATH = RUNTIME_DIR / "backoff.json"
 FAIL_COUNT_PATH = RUNTIME_DIR / "watchdog-failures"
@@ -1456,11 +1798,31 @@ def _get_wg_handshake() -> dict[str, Any]:
     return {"epoch": latest, "iso": iso, "ago": f"{_format_duration(age)} ago"}
 
 
+def _read_json_file(path: Path) -> dict[str, Any]:
+    try:
+        if path.exists():
+            return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {}
+
+
+def _is_manually_disconnected() -> bool:
+    return MANUAL_DISCONNECT_PATH.exists() or LEGACY_MANUAL_DISCONNECT_PATH.exists()
+
+
 def _collect_status() -> dict[str, Any]:
     mode_env = load_mode_env()
     tun0 = _get_tun0_info()
     _, svc_state = _run_cmd(["systemctl", "is-active", "anyconnect-vpn.service"])
+    _, wd_state = _run_cmd(["systemctl", "is-active", "anyconnect-watchdog.timer"])
     _, nft_state = _run_cmd(["systemctl", "is-active", "nftables.service"])
+
+    configured = CONFIG_ENC_PATH.exists()
+    manual_disc = _is_manually_disconnected()
+    breaker = _read_json_file(BREAKER_HALTED_PATH)
+    breaker_halted = bool(breaker)
+    retry_st = _read_json_file(RETRY_STATE_PATH)
 
     uptime_seconds = 0
     uptime_human = "—"
@@ -1479,6 +1841,37 @@ def _collect_status() -> dict[str, Any]:
         except Exception:
             pass
 
+    retry_index = int(retry_st.get("retry_index", 0) or 0)
+    max_retries = int(retry_st.get("max_retries", 9) or 9)
+    next_retry_at = float(retry_st.get("next_retry_at", 0.0) or 0.0)
+    next_retry_in = max(0, int(round(next_retry_at - time.time()))) if next_retry_at > 0 else 0
+    last_error = str(retry_st.get("last_error", "") or "")
+    retry_phase = str(retry_st.get("phase", "") or "")
+
+    breaker_halted_iso = None
+    if breaker_halted and breaker.get("halted_at"):
+        try:
+            breaker_halted_iso = datetime.fromtimestamp(
+                float(breaker["halted_at"]), tz=timezone.utc
+            ).strftime("%Y-%m-%d %H:%M:%S UTC")
+        except Exception:
+            pass
+
+    if not configured:
+        conn_state = "unconfigured"
+    elif breaker_halted:
+        conn_state = "halted"
+    elif manual_disc:
+        conn_state = "disconnected"
+    elif tun0["up"]:
+        conn_state = "connected"
+    elif svc_state == "active" and retry_phase == "backing_off":
+        conn_state = "backing_off"
+    elif svc_state in ("active", "activating"):
+        conn_state = "connecting"
+    else:
+        conn_state = "disconnected"
+
     result: dict[str, Any] = {
         "egress_mode": mode_env["EGRESS_MODE"],
         "client_if": mode_env["CLIENT_IF"],
@@ -1486,11 +1879,23 @@ def _collect_status() -> dict[str, Any]:
         "vlan_tag": mode_env.get("VLAN_TAG", ""),
         "ct_ip": mode_env["CT_IP"],
         "hostname": mode_env["CT_HOSTNAME"],
+        "configured": configured,
+        "connection_state": conn_state,
         "tunnel_up": tun0["up"],
         "tunnel_ip": tun0["ip"],
         "tunnel_mtu": tun0["mtu"],
         "service_state": svc_state or "inactive",
-        "manual_disconnect": MANUAL_DISCONNECT_PATH.exists(),
+        "watchdog_active": wd_state == "active",
+        "manual_disconnect": manual_disc,
+        "breaker_halted": breaker_halted,
+        "breaker_reason": str(breaker.get("reason", "")) if breaker_halted else "",
+        "breaker_halted_iso": breaker_halted_iso,
+        "breaker_retries": int(breaker.get("retries_attempted", 0) or 0) if breaker_halted else 0,
+        "retry_index": retry_index,
+        "max_retries": max_retries,
+        "next_retry_in": next_retry_in,
+        "next_retry_human": _format_duration(next_retry_in) if next_retry_in > 0 else "",
+        "last_error": last_error,
         "uptime_seconds": uptime_seconds,
         "uptime_human": uptime_human,
         "killswitch_active": nft_state == "active",
@@ -1500,6 +1905,34 @@ def _collect_status() -> dict[str, Any]:
     if mode_env["EGRESS_MODE"] == "wireguard":
         result["wireguard_handshake"] = _get_wg_handshake()
     return result
+
+
+def _start_vpn_and_watchdog() -> None:
+    """Clear halt/manual-disconnect flags, enable watchdog timer, and start VPN service."""
+    BREAKER_HALTED_PATH.unlink(missing_ok=True)
+    MANUAL_DISCONNECT_PATH.unlink(missing_ok=True)
+    LEGACY_MANUAL_DISCONNECT_PATH.unlink(missing_ok=True)
+    RETRY_STATE_PATH.unlink(missing_ok=True)
+    BACKOFF_PATH.unlink(missing_ok=True)
+    FAIL_COUNT_PATH.unlink(missing_ok=True)
+    subprocess.run(["systemctl", "enable", "--now", "anyconnect-watchdog.timer"], check=False)
+    subprocess.run(["systemctl", "reset-failed", "anyconnect-vpn.service"], check=False)
+    subprocess.run(["systemctl", "restart", "anyconnect-vpn.service"], check=False)
+
+
+def _stop_vpn_and_watchdog() -> None:
+    """Persist manual disconnect and stop both VPN service and watchdog completely."""
+    MANUAL_DISCONNECT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(MANUAL_DISCONNECT_PATH), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write("1\n")
+    LEGACY_MANUAL_DISCONNECT_PATH.unlink(missing_ok=True)
+    RETRY_STATE_PATH.unlink(missing_ok=True)
+    BACKOFF_PATH.unlink(missing_ok=True)
+    FAIL_COUNT_PATH.unlink(missing_ok=True)
+    subprocess.run(["systemctl", "disable", "--now", "anyconnect-watchdog.timer"], check=False)
+    subprocess.run(["systemctl", "stop", "anyconnect-watchdog.service"], check=False)
+    subprocess.run(["systemctl", "stop", "anyconnect-vpn.service"], check=False)
 
 
 def _safe_config_view(sess: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1725,24 +2158,34 @@ async def api_save_config(request: Request) -> JSONResponse:
     sess.pop("pending_totp_secret", None)
     sess.pop("pending_totp_label", None)
 
-    MANUAL_DISCONNECT_PATH.unlink(missing_ok=True)
-    BACKOFF_PATH.unlink(missing_ok=True)
-    FAIL_COUNT_PATH.unlink(missing_ok=True)
+    _start_vpn_and_watchdog()
 
-    subprocess.run(["systemctl", "reset-failed", "anyconnect-vpn.service"], check=False)
-    subprocess.run(["systemctl", "restart", "anyconnect-vpn.service"], check=False)
+    return JSONResponse(
+        {
+            "ok": True,
+            "message": "Configuration encrypted & saved; connecting VPN.",
+            "config": _safe_config_view(sess),
+            "status": _collect_status(),
+        }
+    )
 
-    return JSONResponse({"ok": True, "message": "Configuration encrypted & saved; reconnecting VPN.", "config": _safe_config_view(sess)})
+
+@app.post("/api/reconnect")
+async def api_reconnect(request: Request) -> JSONResponse:
+    sess = _require_session_api(request)
+    _verify_csrf(request, sess)
+    if not CONFIG_ENC_PATH.exists():
+        raise HTTPException(status_code=400, detail="Save VPN configuration before connecting.")
+    _start_vpn_and_watchdog()
+    return JSONResponse({"ok": True, "message": "Circuit breaker cleared; starting VPN connection.", "status": _collect_status()})
 
 
 @app.post("/api/disconnect")
 async def api_disconnect(request: Request) -> JSONResponse:
     sess = _require_session_api(request)
     _verify_csrf(request, sess)
-    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-    MANUAL_DISCONNECT_PATH.write_text("1\n", encoding="utf-8")
-    subprocess.run(["systemctl", "stop", "anyconnect-vpn.service"], check=False)
-    return JSONResponse({"ok": True, "message": "VPN disconnected."})
+    _stop_vpn_and_watchdog()
+    return JSONResponse({"ok": True, "message": "VPN and watchdog stopped (disconnected).", "status": _collect_status()})
 
 
 @app.get("/api/logs")
@@ -1882,6 +2325,8 @@ HTMLEOF
     .badges { display:flex; gap:.5rem; align-items:center; flex-wrap:wrap; }
     .pill { display:inline-flex; align-items:center; gap:.35rem; padding:.25rem .7rem; border-radius:999px; font-size:.78rem; font-weight:600; border:1px solid var(--border); background:#0f172a; }
     .pill.up { border-color:var(--ok); color:var(--ok); }
+    .pill.warn { border-color:var(--warn); color:var(--warn); }
+    .pill.muted { border-color:var(--border); color:var(--muted); }
     .pill.down { border-color:var(--danger); color:var(--danger); }
     .pill.mode { border-color:var(--accent); color:var(--accent); }
     .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(310px,1fr)); gap:1.2rem; margin-bottom:1.2rem; }
@@ -1898,9 +2343,14 @@ HTMLEOF
     .actions { display:flex; flex-wrap:wrap; gap:.6rem; margin-top:1.1rem; }
     button, a.btn { display:inline-flex; align-items:center; justify-content:center; padding:.6rem 1rem; border-radius:8px; border:1px solid transparent; font-weight:600; font-size:.88rem; cursor:pointer; text-decoration:none; }
     .btn-primary { background:var(--accent); color:#0f172a; }
+    .btn-ok { background:var(--ok); color:#052e16; }
     .btn-danger { background:rgba(248,113,113,.15); border-color:var(--danger); color:#fecaca; }
     .btn-ghost { background:#0f172a; border-color:var(--border); color:var(--text); }
-    button:hover, a.btn:hover { opacity:.9; }
+    button:hover:not(:disabled), a.btn:hover { opacity:.9; }
+    button:disabled { opacity:.42; cursor:not-allowed; }
+    .halt-alert { display:none; padding:.9rem 1.05rem; border-radius:10px; margin-bottom:1.1rem; background:rgba(239,68,68,.16); border:1px solid var(--danger); color:#fecaca; font-size:.9rem; }
+    .halt-alert.show { display:block; }
+    .halt-alert strong { color:#fff; }
     .banner { padding:.7rem .9rem; border-radius:8px; margin-bottom:1rem; font-size:.88rem; display:none; }
     .banner.ok { display:block; background:rgba(74,222,128,.12); border:1px solid var(--ok); color:#bbf7d0; }
     .banner.err { display:block; background:rgba(248,113,113,.15); border:1px solid var(--danger); color:#fecaca; }
@@ -1937,6 +2387,11 @@ HTMLEOF
       </div>
     </header>
 
+    <div id="halt-alert" class="halt-alert {{ 'show' if status.breaker_halted else '' }}">
+      <strong>Circuit Breaker Halted — All Retries &amp; Watchdog Stopped</strong>
+      <div id="halt-reason" style="margin-top:.3rem;">{{ status.breaker_reason }}</div>
+      <div id="halt-time" style="margin-top:.2rem;font-size:.8rem;color:#fca5a5;">{% if status.breaker_halted_iso %}Halted at {{ status.breaker_halted_iso }} · Only manual reconnect will resume.{% endif %}</div>
+    </div>
     <div id="banner" class="banner"></div>
 
     <div class="grid">
@@ -1946,7 +2401,7 @@ HTMLEOF
           <button type="button" class="btn-ghost" style="padding:.3rem .65rem;font-size:.78rem;" onclick="refreshStatus()">Refresh</button>
         </h2>
         <dl class="kv">
-          <dt>Tunnel State</dt><dd id="st-tunnel">{{ 'UP' if status.tunnel_up else 'DOWN' }} ({{ status.service_state }})</dd>
+          <dt>Tunnel State</dt><dd id="st-tunnel">{{ status.connection_state | upper }} ({{ status.service_state }})</dd>
           <dt>Uptime</dt><dd id="st-uptime">{{ status.uptime_human }}</dd>
           <dt>Assigned Tunnel IP</dt><dd id="st-tunip">{{ status.tunnel_ip or '—' }}{% if status.tunnel_mtu %} (MTU {{ status.tunnel_mtu }}){% endif %}</dd>
           <dt>Gateway IP (eth0)</dt><dd>{{ status.ct_ip }}:8443</dd>
@@ -1954,7 +2409,8 @@ HTMLEOF
           {% if status.egress_mode == 'wireguard' %}
             <dt>WG Latest Handshake</dt><dd id="st-wg">{{ status.wireguard_handshake.ago if status.wireguard_handshake else 'No handshake yet' }}</dd>
           {% endif %}
-          <dt>Watchdog Failures</dt><dd id="st-wd">{{ status.watchdog_failures }} / 2</dd>
+          <dt>Watchdog</dt><dd id="st-wd">{{ 'Active' if status.watchdog_active else 'Stopped' }} ({{ status.watchdog_failures }} / 2)</dd>
+          <dt>Retry Budget (1h)</dt><dd id="st-retry">{{ status.retry_index }} / {{ status.max_retries }}</dd>
           <dt>Current TOTP Code</dt>
           <dd>
             <span class="totp-box">
@@ -1964,7 +2420,8 @@ HTMLEOF
           </dd>
         </dl>
         <div class="actions">
-          <button type="button" class="btn-danger" onclick="disconnectVpn()">Disconnect</button>
+          <button id="btn-connect" type="button" class="btn-ok" onclick="reconnectVpn()">Connect</button>
+          <button id="btn-disconnect" type="button" class="btn-danger" onclick="disconnectVpn()">Disconnect</button>
           {% if status.egress_mode == 'wireguard' %}
             <a class="btn btn-ghost" href="/api/wireguard-config">Download udm-wireguard.conf</a>
           {% endif %}
@@ -2026,7 +2483,7 @@ HTMLEOF
           <input id="watchdog_target" name="watchdog_target" type="text" placeholder="intranet.corp.local or 10.50.0.1" value="{{ config.watchdog_target }}">
 
           <div class="actions">
-            <button type="submit" class="btn-primary">Save &amp; Reconnect</button>
+            <button id="btn-save-cfg" type="submit" class="btn-primary">Save &amp; Reconnect</button>
           </div>
         </form>
 
@@ -2069,29 +2526,130 @@ HTMLEOF
       el.className = "banner " + (isErr ? "err" : "ok");
     }
 
+    function applyStatusToUi(st) {
+      const state = st.connection_state || (st.tunnel_up ? "connected" : "disconnected");
+      const pill = document.getElementById("tunnel-pill");
+      const stTunnel = document.getElementById("st-tunnel");
+      const btnConn = document.getElementById("btn-connect");
+      const btnDisc = document.getElementById("btn-disconnect");
+      const btnSave = document.getElementById("btn-save-cfg");
+      const haltAlert = document.getElementById("halt-alert");
+
+      if (st.breaker_halted) {
+        haltAlert.className = "halt-alert show";
+        document.getElementById("halt-reason").textContent = st.breaker_reason || "Circuit breaker tripped.";
+        document.getElementById("halt-time").textContent = st.breaker_halted_iso
+          ? ("Halted at " + st.breaker_halted_iso + " · Watchdog and VPN service stopped; only manual reconnect will retry.")
+          : "Watchdog and VPN service stopped; only manual reconnect will retry.";
+      } else {
+        haltAlert.className = "halt-alert";
+      }
+
+      if (state === "connected") {
+        pill.textContent = "Connected (Tunnel UP)";
+        pill.className = "pill up";
+        stTunnel.textContent = "CONNECTED (" + st.service_state + ")";
+        btnConn.textContent = "Reconnect";
+        btnConn.className = "btn-ghost";
+        btnConn.disabled = false;
+        btnDisc.textContent = "Disconnect";
+        btnDisc.className = "btn-danger";
+        btnDisc.disabled = false;
+        if (btnSave) btnSave.textContent = "Save & Reconnect";
+      } else if (state === "connecting") {
+        pill.textContent = "Connecting...";
+        pill.className = "pill warn";
+        stTunnel.textContent = st.retry_index > 0
+          ? ("CONNECTING (retry " + st.retry_index + "/" + st.max_retries + ")")
+          : "CONNECTING...";
+        btnConn.textContent = "Connecting...";
+        btnConn.className = "btn-ghost";
+        btnConn.disabled = true;
+        btnDisc.textContent = "Disconnect";
+        btnDisc.className = "btn-danger";
+        btnDisc.disabled = false;
+        if (btnSave) btnSave.textContent = "Save & Reconnect";
+      } else if (state === "backing_off") {
+        const waitTxt = st.next_retry_human ? (" in " + st.next_retry_human) : "";
+        pill.textContent = "Retrying (" + st.retry_index + "/" + st.max_retries + ")";
+        pill.className = "pill warn";
+        stTunnel.textContent = "BACKING OFF — retry " + st.retry_index + "/" + st.max_retries + waitTxt
+          + (st.last_error ? (" (" + st.last_error + ")") : "");
+        btnConn.textContent = "Reconnect Now";
+        btnConn.className = "btn-primary";
+        btnConn.disabled = false;
+        btnDisc.textContent = "Disconnect";
+        btnDisc.className = "btn-danger";
+        btnDisc.disabled = false;
+        if (btnSave) btnSave.textContent = "Save & Reconnect";
+      } else if (state === "halted") {
+        pill.textContent = "HALTED (Circuit Breaker)";
+        pill.className = "pill down";
+        stTunnel.textContent = "HALTED — circuit breaker tripped (service & watchdog stopped)";
+        btnConn.textContent = "Manual Reconnect";
+        btnConn.className = "btn-ok";
+        btnConn.disabled = false;
+        btnDisc.textContent = "Stopped (Halted)";
+        btnDisc.className = "btn-ghost";
+        btnDisc.disabled = true;
+        if (btnSave) btnSave.textContent = "Save & Connect";
+      } else if (state === "disconnected") {
+        pill.textContent = "Disconnected";
+        pill.className = "pill muted";
+        stTunnel.textContent = "DISCONNECTED (service & watchdog stopped)";
+        btnConn.textContent = "Connect";
+        btnConn.className = "btn-ok";
+        btnConn.disabled = false;
+        btnDisc.textContent = "Disconnected";
+        btnDisc.className = "btn-ghost";
+        btnDisc.disabled = true;
+        if (btnSave) btnSave.textContent = "Save & Connect";
+      } else {
+        pill.textContent = "Not Configured";
+        pill.className = "pill muted";
+        stTunnel.textContent = "NOT CONFIGURED";
+        btnConn.textContent = "Connect";
+        btnConn.className = "btn-ghost";
+        btnConn.disabled = true;
+        btnDisc.textContent = "Disconnected";
+        btnDisc.className = "btn-ghost";
+        btnDisc.disabled = true;
+        if (btnSave) btnSave.textContent = "Save & Connect";
+      }
+
+      const ks = document.getElementById("ks-pill");
+      ks.textContent = "Kill Switch: " + (st.killswitch_active ? "Active" : "Inactive");
+      ks.className = "pill " + (st.killswitch_active ? "up" : "down");
+
+      document.getElementById("st-uptime").textContent = st.uptime_human || "—";
+      document.getElementById("st-tunip").textContent = st.tunnel_ip ? (st.tunnel_ip + (st.tunnel_mtu ? " (MTU " + st.tunnel_mtu + ")" : "")) : "—";
+      document.getElementById("st-wd").textContent = (st.watchdog_active ? "Active" : "Stopped") + " (" + st.watchdog_failures + " / 2)";
+
+      const retryEl = document.getElementById("st-retry");
+      if (retryEl) {
+        if (st.breaker_halted) {
+          retryEl.textContent = st.breaker_retries + " / " + st.max_retries + " (HALTED)";
+        } else if (state === "backing_off") {
+          retryEl.textContent = st.retry_index + " / " + st.max_retries + (st.next_retry_human ? (" · next in " + st.next_retry_human) : "");
+        } else {
+          retryEl.textContent = st.retry_index + " / " + st.max_retries + " (1h window)";
+        }
+      }
+
+      const wgEl = document.getElementById("st-wg");
+      if (wgEl && st.wireguard_handshake) {
+        wgEl.textContent = st.wireguard_handshake.iso
+          ? (st.wireguard_handshake.iso + " (" + st.wireguard_handshake.ago + ")")
+          : st.wireguard_handshake.ago;
+      }
+    }
+
     async function refreshStatus() {
       try {
         const res = await fetch("/api/status", { credentials: "same-origin" });
         if (res.status === 401) { window.location = "/login"; return; }
         const st = await res.json();
-        const pill = document.getElementById("tunnel-pill");
-        pill.textContent = st.tunnel_up ? "Tunnel UP" : "Tunnel DOWN";
-        pill.className = "pill " + (st.tunnel_up ? "up" : "down");
-
-        const ks = document.getElementById("ks-pill");
-        ks.textContent = "Kill Switch: " + (st.killswitch_active ? "Active" : "Inactive");
-        ks.className = "pill " + (st.killswitch_active ? "up" : "down");
-
-        document.getElementById("st-tunnel").textContent = (st.tunnel_up ? "UP" : "DOWN") + " (" + st.service_state + ")";
-        document.getElementById("st-uptime").textContent = st.uptime_human || "—";
-        document.getElementById("st-tunip").textContent = st.tunnel_ip ? (st.tunnel_ip + (st.tunnel_mtu ? " (MTU " + st.tunnel_mtu + ")" : "")) : "—";
-        document.getElementById("st-wd").textContent = st.watchdog_failures + " / 2";
-        const wgEl = document.getElementById("st-wg");
-        if (wgEl && st.wireguard_handshake) {
-          wgEl.textContent = st.wireguard_handshake.iso
-            ? (st.wireguard_handshake.iso + " (" + st.wireguard_handshake.ago + ")")
-            : st.wireguard_handshake.ago;
-        }
+        applyStatusToUi(st);
       } catch (e) {
         console.error(e);
       }
@@ -2139,7 +2697,8 @@ HTMLEOF
         document.getElementById("totp_secret").placeholder = "•••••••• (leave blank to keep)";
       }
       resetQrUi();
-      showBanner(data.message || "Saved and reconnecting.", false);
+      showBanner(data.message || "Saved and connecting.", false);
+      if (data.status) applyStatusToUi(data.status);
       refreshTotpCode();
       setTimeout(() => { refreshStatus(); refreshLogs(); }, 1500);
     }
@@ -2246,7 +2805,25 @@ HTMLEOF
       }
     });
 
+    async function reconnectVpn() {
+      const btnConn = document.getElementById("btn-connect");
+      btnConn.disabled = true;
+      btnConn.textContent = "Connecting...";
+      const res = await fetch("/api/reconnect", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "X-CSRF-Token": CSRF_TOKEN }
+      });
+      const data = await res.json();
+      showBanner(data.message || data.detail || "Reconnecting...", !res.ok);
+      if (data.status) applyStatusToUi(data.status);
+      setTimeout(() => { refreshStatus(); refreshLogs(); }, 1500);
+    }
+
     async function disconnectVpn() {
+      const btnDisc = document.getElementById("btn-disconnect");
+      btnDisc.disabled = true;
+      btnDisc.textContent = "Disconnecting...";
       const res = await fetch("/api/disconnect", {
         method: "POST",
         credentials: "same-origin",
@@ -2254,7 +2831,8 @@ HTMLEOF
       });
       const data = await res.json();
       showBanner(data.message || "Disconnected.", !res.ok);
-      setTimeout(() => { refreshStatus(); refreshLogs(); }, 1000);
+      if (data.status) applyStatusToUi(data.status);
+      setTimeout(() => { refreshStatus(); refreshLogs(); }, 800);
     }
 
     async function changePassword(ev) {
@@ -2279,7 +2857,7 @@ HTMLEOF
     refreshStatus();
     refreshTotpCode();
     refreshLogs();
-    setInterval(refreshStatus, 10000);
+    setInterval(refreshStatus, 5000);
   </script>
 </body>
 </html>
@@ -2315,15 +2893,19 @@ Description=Cisco AnyConnect OpenConnect VPN Gateway Daemon
 After=network-online.target nftables.service anyconnect-mgmt-route.service
 Wants=network-online.target nftables.service anyconnect-mgmt-route.service
 ConditionPathExists=/etc/anyconnect-gw/config.enc
+ConditionPathExists=!/etc/anyconnect-gw/breaker-halted.json
+ConditionPathExists=!/etc/anyconnect-gw/manual-disconnect
 StartLimitIntervalSec=300
-StartLimitBurst=10
+StartLimitBurst=5
 
 [Service]
 Type=simple
 ExecStart=/opt/anyconnect-gw/venv/bin/python3 /opt/anyconnect-gw/vpn_runner.py
 ExecStopPost=/opt/anyconnect-gw/vpn-cleanup.sh
-Restart=always
+Restart=on-failure
 RestartSec=15
+RestartPreventExitStatus=42
+SuccessExitStatus=42
 TimeoutStopSec=15
 UMask=0077
 Environment=PYTHONUNBUFFERED=1
@@ -2338,6 +2920,9 @@ EOF
 [Unit]
 Description=AnyConnect VPN Tunnel Health Watchdog
 After=network-online.target
+ConditionPathExists=/etc/anyconnect-gw/config.enc
+ConditionPathExists=!/etc/anyconnect-gw/breaker-halted.json
+ConditionPathExists=!/etc/anyconnect-gw/manual-disconnect
 
 [Service]
 Type=oneshot
