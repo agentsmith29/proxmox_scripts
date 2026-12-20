@@ -998,6 +998,7 @@ PYEOF
 from __future__ import annotations
 
 import collections
+import email.utils
 import json
 import os
 import re
@@ -1036,9 +1037,7 @@ SESSION_META_PATH = RUNTIME_DIR / "session-meta.json"
 FAIL_COUNT_PATH = RUNTIME_DIR / "watchdog-failures"
 DEFAULT_ESTIMATED_SESSION_SEC = 12 * 3600
 
-_SESSION_EXPIRE_AT_RE = re.compile(
-    r"Session authentication will expire at\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})"
-)
+_SESSION_EXPIRE_AT_RE = re.compile(r"Session authentication will expire at\s+(.+)$")
 _SESSION_TIMEOUT_SEC_RE = re.compile(r"(?i)(?:X-CSTP-Session-Timeout|Session timeout)\s*:\s*(\d+)")
 
 _AUTH_FAIL_RE = re.compile(
@@ -1133,7 +1132,17 @@ def _write_session_meta(connected_at: float, expires_at: float, source: str) -> 
 def _parse_session_expiry_from_line(line: str, now_ts: float) -> float | None:
     m = _SESSION_EXPIRE_AT_RE.search(line)
     if m:
-        raw_dt = " ".join(m.group(1).split())
+        raw_dt = " ".join(m.group(1).strip().split())
+        # OpenConnect >= 9.20 uses RFC 2822 format: "Mon, 21 Dec 2026 01:03:56 UTC"
+        try:
+            dt = email.utils.parsedate_to_datetime(raw_dt)
+            if dt is not None:
+                exp = dt.timestamp()
+                if exp > now_ts + 60:
+                    return exp
+        except Exception:
+            pass
+        # OpenConnect < 9.20 uses ctime format: "Thu Dec 17 18:48:54 2026"
         try:
             st = time.strptime(raw_dt, "%a %b %d %H:%M:%S %Y")
             exp = time.mktime(st)
