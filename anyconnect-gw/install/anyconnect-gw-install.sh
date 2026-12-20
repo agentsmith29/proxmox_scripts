@@ -103,6 +103,97 @@ install_packages() {
   msg_ok "Required packages installed."
 }
 
+_openconnect_version_ge_920() {
+  local bin=""
+  if [[ -x /usr/local/sbin/openconnect ]]; then
+    bin="/usr/local/sbin/openconnect"
+  elif command -v openconnect >/dev/null 2>&1; then
+    bin="$(command -v openconnect)"
+  else
+    return 1
+  fi
+  local ver
+  ver="$("${bin}" --version 2>/dev/null | grep -oE 'OpenConnect version v?[0-9]+\.[0-9]+' | grep -oE '[0-9]+\.[0-9]+' | head -n 1 || true)"
+  [[ -n "${ver}" ]] || return 1
+  local major minor
+  major="${ver%%.*}"
+  minor="${ver#*.}"
+  if (( 10#${major} > 9 )) || (( 10#${major} == 9 && 10#${minor} >= 20 )); then
+    return 0
+  fi
+  return 1
+}
+
+ensure_modern_openconnect() {
+  # OpenConnect < 9.20 lacks RFC 9266 tls-exporter STRAP channel bindings for TLS 1.3
+  # (upstream GitLab #659), causing Cisco Secure Firewall headends to return HTTP 401
+  # ("Cookie was rejected by server") after successful authentication.
+  if _openconnect_version_ge_920; then
+    local oc_bin="openconnect"
+    if [[ -x /usr/local/sbin/openconnect ]]; then
+      oc_bin="/usr/local/sbin/openconnect"
+    fi
+    msg_ok "OpenConnect >= 9.20 already present ($("${oc_bin}" --version | head -n 1))."
+    return 0
+  fi
+
+  local oc_ver="9.21"
+  local oc_url="https://www.infradead.org/openconnect/download/openconnect-${oc_ver}.tar.gz"
+  local oc_sha256="5b32369467db6e5f317aa1ed12cfcbb81ed00bdbc765450b6bfcbdc300944a58"
+  local build_dir="/tmp/openconnect-build-$$"
+  local -a build_pkgs=(gcc make pkg-config libgnutls28-dev libxml2-dev zlib1g-dev liblz4-dev)
+  local -a newly_installed=()
+  local pkg
+
+  msg_info "Building OpenConnect v${oc_ver} (TLS 1.3 STRAP channel-binding support)..."
+  export DEBIAN_FRONTEND=noninteractive
+  for pkg in "${build_pkgs[@]}"; do
+    if ! dpkg -s "${pkg}" >/dev/null 2>&1; then
+      newly_installed+=("${pkg}")
+    fi
+  done
+
+  if (( ${#newly_installed[@]} > 0 )); then
+    apt-get update -qq
+    apt-get install -y -qq --no-install-recommends "${newly_installed[@]}"
+  fi
+
+  rm -rf "${build_dir}"
+  mkdir -p "${build_dir}"
+  (
+    cd "${build_dir}"
+    curl -fsSLO "${oc_url}"
+    printf '%s  %s\n' "${oc_sha256}" "openconnect-${oc_ver}.tar.gz" | sha256sum -c - >/dev/null
+    tar -xzf "openconnect-${oc_ver}.tar.gz"
+    cd "openconnect-${oc_ver}"
+    ./configure \
+      --prefix=/usr/local \
+      --with-vpnc-script=/usr/share/vpnc-scripts/vpnc-script \
+      --disable-nls \
+      --without-java \
+      --without-gssapi \
+      --without-stoken \
+      --without-libpcsclite \
+      --without-libpskc \
+      --without-libproxy \
+      >/dev/null
+    make -j"$(nproc)" >/dev/null 2>&1
+    make install >/dev/null 2>&1
+  )
+  ldconfig
+  rm -rf "${build_dir}"
+
+  if (( ${#newly_installed[@]} > 0 )); then
+    apt-get purge -y -qq --auto-remove "${newly_installed[@]}" >/dev/null 2>&1 || true
+    apt-get clean
+  fi
+
+  if ! _openconnect_version_ge_920; then
+    die "OpenConnect v${oc_ver} build completed, but version verification failed."
+  fi
+  msg_ok "Installed $(/usr/local/sbin/openconnect --version | head -n 1) into /usr/local/sbin/openconnect."
+}
+
 prepare_directories() {
   msg_info "Creating configuration, runtime, and application directories..."
   install -d -m 0700 -o root -g root "${CONFIG_DIR}"
@@ -487,7 +578,7 @@ case "${reason:-}" in
     : >"${DNS_FILE}"
     chmod 0644 "${DNS_FILE}"
     reload_dnsmasq
-    rm -f "${CONNECTED_AT_FILE}"
+    rm -f "${CONNECTED_AT_FILE}" /run/anyconnect-gw/session-meta.json
     ;;
 esac
 EOF
@@ -503,7 +594,7 @@ set -euo pipefail
 
 : >/run/anyconnect-gw-dns.conf
 chmod 0644 /run/anyconnect-gw-dns.conf
-rm -f /run/anyconnect-gw/connected-at
+rm -f /run/anyconnect-gw/connected-at /run/anyconnect-gw/session-meta.json
 systemctl kill -s HUP dnsmasq.service 2>/dev/null || true
 
 if ! ip link show dev tun0 >/dev/null 2>&1; then
@@ -941,13 +1032,23 @@ CONNECT_HANDSHAKE_TIMEOUT_SEC = 20.0
 BREAKER_EXIT_CODE = 42
 
 CONNECTED_AT_PATH = RUNTIME_DIR / "connected-at"
+SESSION_META_PATH = RUNTIME_DIR / "session-meta.json"
 FAIL_COUNT_PATH = RUNTIME_DIR / "watchdog-failures"
+DEFAULT_ESTIMATED_SESSION_SEC = 12 * 3600
+
+_SESSION_EXPIRE_AT_RE = re.compile(
+    r"Session authentication will expire at\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})"
+)
+_SESSION_TIMEOUT_SEC_RE = re.compile(r"(?i)(?:X-CSTP-Session-Timeout|Session timeout)\s*:\s*(\d+)")
 
 _AUTH_FAIL_RE = re.compile(
     r"(?i)(login failed|login error|authentication failed|failed to obtain webvpn cookie|"
-    r"user input required in non-interactive mode|invalid username or password)"
+    r"user input required in non-interactive mode|invalid username or password|"
+    r"cookie was rejected|401 unauthorized)"
 )
 _CERT_FAIL_RE = re.compile(r"(?i)(server certificate verify failed|ssl connection failure|certificate expired)")
+_DEFAULT_USER_AGENT = "AnyConnect Linux_64 5.1.10.233"
+_DEFAULT_VERSION_STRING = "5.1.10.233"
 
 _shutdown_requested = False
 _child_proc: subprocess.Popen[bytes] | None = None
@@ -995,6 +1096,8 @@ def _write_retry_state(
     auth_failures: int,
     next_retry_at: float,
     last_error: str,
+    wait_started_at: float = 0.0,
+    wait_total_sec: float = 0.0,
 ) -> None:
     _atomic_write_json(
         RETRY_STATE_PATH,
@@ -1005,10 +1108,48 @@ def _write_retry_state(
             "max_retries": MAX_RETRIES,
             "auth_failures": auth_failures,
             "next_retry_at": next_retry_at,
+            "wait_started_at": wait_started_at,
+            "wait_total_sec": wait_total_sec,
             "last_error": last_error,
             "updated_at": time.time(),
         },
     )
+
+
+def _write_session_meta(connected_at: float, expires_at: float, source: str) -> None:
+    duration_sec = max(60, int(round(expires_at - connected_at)))
+    _atomic_write_json(
+        SESSION_META_PATH,
+        {
+            "connected_at": connected_at,
+            "expires_at": expires_at,
+            "duration_sec": duration_sec,
+            "source": source,
+            "updated_at": time.time(),
+        },
+    )
+
+
+def _parse_session_expiry_from_line(line: str, now_ts: float) -> float | None:
+    m = _SESSION_EXPIRE_AT_RE.search(line)
+    if m:
+        raw_dt = " ".join(m.group(1).split())
+        try:
+            st = time.strptime(raw_dt, "%a %b %d %H:%M:%S %Y")
+            exp = time.mktime(st)
+            if exp > now_ts + 60:
+                return exp
+        except Exception:
+            pass
+    m2 = _SESSION_TIMEOUT_SEC_RE.search(line)
+    if m2:
+        try:
+            secs = int(m2.group(1))
+            if 60 <= secs <= 7 * 86400:
+                return now_ts + secs
+        except Exception:
+            pass
+    return None
 
 
 def _is_manually_disconnected() -> bool:
@@ -1099,6 +1240,7 @@ def _clear_dns_and_restore_route() -> None:
         DNS_UPSTREAM_PATH.write_text("", encoding="utf-8")
         os.chmod(DNS_UPSTREAM_PATH, 0o644)
         CONNECTED_AT_PATH.unlink(missing_ok=True)
+        SESSION_META_PATH.unlink(missing_ok=True)
         subprocess.run(
             ["systemctl", "kill", "-s", "HUP", "dnsmasq.service"],
             stdout=subprocess.DEVNULL,
@@ -1120,6 +1262,44 @@ def _tun0_connected_since(attempt_start_wall: float) -> bool:
         return False
 
 
+def _find_openconnect_binary() -> str:
+    """Prefer /usr/local/sbin/openconnect (e.g. v9.21+) regardless of systemd PATH."""
+    for candidate in ("/usr/local/sbin/openconnect", "/usr/local/bin/openconnect"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return shutil.which("openconnect") or "/usr/sbin/openconnect"
+
+
+def _detect_openconnect_version(bin_path: str) -> tuple[int, int] | None:
+    try:
+        out = subprocess.check_output([bin_path, "--version"], text=True, stderr=subprocess.DEVNULL, timeout=3)
+        m = re.search(r"OpenConnect version v?(\d+)\.(\d+)", out)
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    except Exception:
+        pass
+    return None
+
+
+def _build_openconnect_env(bin_path: str, oc_ver: tuple[int, int] | None) -> dict[str, str]:
+    """If OpenConnect < 9.20 is used with GnuTLS, restrict TLS to 1.2 to avoid STRAP #659."""
+    env = dict(os.environ)
+    if oc_ver is not None and oc_ver < (9, 20):
+        cfg_path = RUNTIME_DIR / "gnutls-tls12.cfg"
+        try:
+            RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text("[overrides]\ndisabled-version = tls1.3\n", encoding="utf-8")
+            os.chmod(cfg_path, 0o644)
+            env["GNUTLS_SYSTEM_PRIORITY_FILE"] = str(cfg_path)
+            print(
+                f"OpenConnect {oc_ver[0]}.{oc_ver[1]} < 9.20 detected; forcing TLS 1.2 via GNUTLS_SYSTEM_PRIORITY_FILE.",
+                flush=True,
+            )
+        except Exception:
+            pass
+    return env
+
+
 def _run_openconnect_attempt(cfg: dict[str, Any], attempt_label: str) -> tuple[int, bool, bool, str]:
     """Run one OpenConnect session. Returns (rc, ever_connected, is_auth_failure, error_summary)."""
     global _child_proc
@@ -1131,10 +1311,16 @@ def _run_openconnect_attempt(cfg: dict[str, Any], attempt_label: str) -> tuple[i
     auth_group = (cfg.get("auth_group") or "").strip()
     server_cert_pin = (cfg.get("server_cert_pin") or "").strip()
 
-    openconnect_bin = shutil.which("openconnect") or "/usr/sbin/openconnect"
+    openconnect_bin = _find_openconnect_binary()
+    oc_ver = _detect_openconnect_version(openconnect_bin)
+    oc_env = _build_openconnect_env(openconnect_bin, oc_ver)
+    user_agent = (cfg.get("user_agent") or _DEFAULT_USER_AGENT).strip()
+    version_string = (cfg.get("version_string") or _DEFAULT_VERSION_STRING).strip()
     cmd = [
         openconnect_bin,
         "--protocol=anyconnect",
+        f"--useragent={user_agent}",
+        f"--version-string={version_string}",
         "--passwd-on-stdin",
         "--non-inter",
         "--interface=tun0",
@@ -1157,8 +1343,9 @@ def _run_openconnect_attempt(cfg: dict[str, Any], attempt_label: str) -> tuple[i
         cmd.extend(["--servercert", server_cert_pin])
     cmd.append(server_uri)
 
+    ver_str = f"v{oc_ver[0]}.{oc_ver[1]}" if oc_ver else "unknown"
     print(
-        f"Starting OpenConnect ({attempt_label}) to {server_uri} "
+        f"Starting OpenConnect {ver_str} ({attempt_label}) to {server_uri} "
         f"(user={username}, totp={'enabled' if totp_raw else 'disabled'})...",
         flush=True,
     )
@@ -1168,6 +1355,8 @@ def _run_openconnect_attempt(cfg: dict[str, Any], attempt_label: str) -> tuple[i
     recent_lines: collections.deque[str] = collections.deque(maxlen=60)
     ever_connected = False
     timed_out = False
+    session_meta_lock = threading.Lock()
+    server_expires_at: list[float] = [0.0]
 
     def _stream_reader(pipe: Any) -> None:
         try:
@@ -1175,6 +1364,17 @@ def _run_openconnect_attempt(cfg: dict[str, Any], attempt_label: str) -> tuple[i
                 line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
                 recent_lines.append(line)
                 print(line, flush=True)
+                exp_ts = _parse_session_expiry_from_line(line, time.time())
+                if exp_ts is not None:
+                    with session_meta_lock:
+                        server_expires_at[0] = exp_ts
+                        conn_ts = attempt_wall
+                        try:
+                            if CONNECTED_AT_PATH.exists():
+                                conn_ts = float(CONNECTED_AT_PATH.read_text(encoding="utf-8").strip())
+                        except Exception:
+                            pass
+                        _write_session_meta(conn_ts, exp_ts, "server")
         except Exception:
             pass
         finally:
@@ -1191,6 +1391,7 @@ def _run_openconnect_attempt(cfg: dict[str, Any], attempt_label: str) -> tuple[i
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             pass_fds=pass_fds,
+            env=oc_env,
         )
         if cfg_fd is not None:
             os.close(cfg_fd)
@@ -1213,6 +1414,15 @@ def _run_openconnect_attempt(cfg: dict[str, Any], attempt_label: str) -> tuple[i
             if not ever_connected and _tun0_connected_since(attempt_wall):
                 ever_connected = True
                 _write_retry_state("connected", 0.0, 0, 0, 0.0, "")
+                with session_meta_lock:
+                    if server_expires_at[0] <= 0.0:
+                        conn_ts = attempt_wall
+                        try:
+                            if CONNECTED_AT_PATH.exists():
+                                conn_ts = float(CONNECTED_AT_PATH.read_text(encoding="utf-8").strip())
+                        except Exception:
+                            pass
+                        _write_session_meta(conn_ts, conn_ts + DEFAULT_ESTIMATED_SESSION_SEC, "estimated")
             if rc is not None:
                 break
             if _shutdown_requested:
@@ -1318,7 +1528,17 @@ def main() -> int:
             return BREAKER_EXIT_CODE
 
         attempt_label = "initial session" if retry_index == 0 else f"retry {retry_index}/{MAX_RETRIES}"
-        _write_retry_state("connecting", first_failure_ts, retry_index, auth_failures, 0.0, "")
+        attempt_now = time.time()
+        _write_retry_state(
+            "connecting",
+            first_failure_ts,
+            retry_index,
+            auth_failures,
+            0.0,
+            "",
+            wait_started_at=attempt_now,
+            wait_total_sec=CONNECT_HANDSHAKE_TIMEOUT_SEC,
+        )
 
         rc, ever_connected, is_auth_fail, summary = _run_openconnect_attempt(cfg, attempt_label)
 
@@ -1376,7 +1596,16 @@ def main() -> int:
             file=sys.stderr,
             flush=True,
         )
-        _write_retry_state("backing_off", first_failure_ts, retry_index, auth_failures, target_ts, summary)
+        _write_retry_state(
+            "backing_off",
+            first_failure_ts,
+            retry_index,
+            auth_failures,
+            target_ts,
+            summary,
+            wait_started_at=now,
+            wait_total_sec=max(1.0, target_ts - now),
+        )
 
         if not _interruptible_sleep_until(target_ts):
             return 0
@@ -1665,8 +1894,12 @@ LOGIN_WINDOW_SECONDS = 300
 LOGIN_MAX_ATTEMPTS = 10
 
 CONNECTED_AT_PATH = RUNTIME_DIR / "connected-at"
+SESSION_META_PATH = RUNTIME_DIR / "session-meta.json"
 BACKOFF_PATH = RUNTIME_DIR / "backoff.json"
 FAIL_COUNT_PATH = RUNTIME_DIR / "watchdog-failures"
+DEFAULT_ESTIMATED_SESSION_SEC = 12 * 3600
+HANDSHAKE_TIMEOUT_SEC = 20
+RETRY_BUDGET_WINDOW_SEC = 3600
 
 # In-memory sessions: token -> {"expires": float, "csrf": str}
 _SESSIONS: dict[str, dict[str, Any]] = {}
@@ -1824,15 +2057,37 @@ def _collect_status() -> dict[str, Any]:
     breaker_halted = bool(breaker)
     retry_st = _read_json_file(RETRY_STATE_PATH)
 
+    now = time.time()
     uptime_seconds = 0
     uptime_human = "—"
+    connected_at = 0.0
     if tun0["up"] and CONNECTED_AT_PATH.exists():
         try:
-            started = int(CONNECTED_AT_PATH.read_text(encoding="utf-8").strip())
-            uptime_seconds = max(0, int(time.time()) - started)
+            connected_at = float(CONNECTED_AT_PATH.read_text(encoding="utf-8").strip())
+            uptime_seconds = max(0, int(now - connected_at))
             uptime_human = _format_duration(uptime_seconds)
         except Exception:
             pass
+
+    session_meta = _read_json_file(SESSION_META_PATH) if tun0["up"] else {}
+    session_connected_at = float(session_meta.get("connected_at", 0.0) or 0.0) or connected_at
+    session_expires_at = float(session_meta.get("expires_at", 0.0) or 0.0)
+    session_source = str(session_meta.get("source", "") or "")
+    if tun0["up"] and session_connected_at > 0 and session_expires_at <= 0:
+        session_expires_at = session_connected_at + DEFAULT_ESTIMATED_SESSION_SEC
+        session_source = "estimated"
+    session_duration = max(1, int(round(session_expires_at - session_connected_at))) if session_expires_at > session_connected_at else 0
+    session_remaining = max(0, int(round(session_expires_at - now))) if session_expires_at > 0 else 0
+    session_pct = (
+        round(min(100.0, max(0.0, ((now - session_connected_at) / session_duration) * 100.0)), 1)
+        if session_duration > 0 and tun0["up"]
+        else 0.0
+    )
+    session_expires_iso = (
+        datetime.fromtimestamp(session_expires_at, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        if session_expires_at > 0 and tun0["up"]
+        else None
+    )
 
     watchdog_failures = 0
     if FAIL_COUNT_PATH.exists():
@@ -1843,8 +2098,11 @@ def _collect_status() -> dict[str, Any]:
 
     retry_index = int(retry_st.get("retry_index", 0) or 0)
     max_retries = int(retry_st.get("max_retries", 9) or 9)
+    first_failure_ts = float(retry_st.get("first_failure_ts", 0.0) or 0.0)
     next_retry_at = float(retry_st.get("next_retry_at", 0.0) or 0.0)
-    next_retry_in = max(0, int(round(next_retry_at - time.time()))) if next_retry_at > 0 else 0
+    wait_started_at = float(retry_st.get("wait_started_at", 0.0) or 0.0)
+    wait_total_sec = float(retry_st.get("wait_total_sec", 0.0) or 0.0)
+    next_retry_in = max(0, int(round(next_retry_at - now))) if next_retry_at > 0 else 0
     last_error = str(retry_st.get("last_error", "") or "")
     retry_phase = str(retry_st.get("phase", "") or "")
 
@@ -1901,6 +2159,25 @@ def _collect_status() -> dict[str, Any]:
         "killswitch_active": nft_state == "active",
         "watchdog_failures": watchdog_failures,
         "wireguard_handshake": None,
+        "server_now": now,
+        "session": {
+            "connected_at": session_connected_at if tun0["up"] else 0.0,
+            "expires_at": session_expires_at if tun0["up"] else 0.0,
+            "duration_sec": session_duration if tun0["up"] else 0,
+            "remaining_sec": session_remaining if tun0["up"] else 0,
+            "percent": session_pct,
+            "expires_iso": session_expires_iso,
+            "source": session_source if tun0["up"] else "",
+        },
+        "reconnect_progress": {
+            "phase": conn_state,
+            "wait_started_at": wait_started_at,
+            "next_retry_at": next_retry_at,
+            "wait_total_sec": wait_total_sec,
+            "first_failure_ts": first_failure_ts,
+            "budget_end_ts": (first_failure_ts + RETRY_BUDGET_WINDOW_SEC) if first_failure_ts > 0 else 0.0,
+            "handshake_timeout_sec": HANDSHAKE_TIMEOUT_SEC,
+        },
     }
     if mode_env["EGRESS_MODE"] == "wireguard":
         result["wireguard_handshake"] = _get_wg_handshake()
@@ -1913,6 +2190,7 @@ def _start_vpn_and_watchdog() -> None:
     MANUAL_DISCONNECT_PATH.unlink(missing_ok=True)
     LEGACY_MANUAL_DISCONNECT_PATH.unlink(missing_ok=True)
     RETRY_STATE_PATH.unlink(missing_ok=True)
+    SESSION_META_PATH.unlink(missing_ok=True)
     BACKOFF_PATH.unlink(missing_ok=True)
     FAIL_COUNT_PATH.unlink(missing_ok=True)
     subprocess.run(["systemctl", "enable", "--now", "anyconnect-watchdog.timer"], check=False)
@@ -1928,6 +2206,7 @@ def _stop_vpn_and_watchdog() -> None:
         fh.write("1\n")
     LEGACY_MANUAL_DISCONNECT_PATH.unlink(missing_ok=True)
     RETRY_STATE_PATH.unlink(missing_ok=True)
+    SESSION_META_PATH.unlink(missing_ok=True)
     BACKOFF_PATH.unlink(missing_ok=True)
     FAIL_COUNT_PATH.unlink(missing_ok=True)
     subprocess.run(["systemctl", "disable", "--now", "anyconnect-watchdog.timer"], check=False)
@@ -2361,6 +2640,21 @@ HTMLEOF
     .totp-box { display:inline-flex; align-items:center; gap:.55rem; }
     .totp-code { font-size:1.15rem; font-weight:700; letter-spacing:.14em; color:var(--accent); }
     .totp-meta { font-size:.78rem; color:var(--muted); }
+    .prog-box { margin-top:1rem; padding:.8rem .9rem; border:1px solid var(--border); border-radius:9px; background:#0f172a; }
+    .prog-row + .prog-row { margin-top:.75rem; padding-top:.7rem; border-top:1px solid rgba(51,65,85,.65); }
+    .prog-head { display:flex; justify-content:space-between; align-items:baseline; gap:.6rem; font-size:.8rem; margin-bottom:.38rem; flex-wrap:wrap; }
+    .prog-title { font-weight:600; color:#e2e8f0; }
+    .prog-val { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; color:var(--accent); font-size:.78rem; }
+    .prog-track { width:100%; height:9px; background:#1e293b; border-radius:999px; overflow:hidden; border:1px solid rgba(51,65,85,.8); }
+    .prog-fill { height:100%; width:0%; border-radius:999px; transition:width .45s ease; }
+    .prog-fill.ok { background:linear-gradient(90deg,#22c55e,#4ade80); }
+    .prog-fill.accent { background:linear-gradient(90deg,#0284c7,#38bdf8); }
+    .prog-fill.warn { background:linear-gradient(90deg,#d97706,#fbbf24); }
+    .prog-fill.danger { background:linear-gradient(90deg,#dc2626,#f87171); }
+    .prog-fill.muted { background:#475569; }
+    .prog-fill.striped { background-size:24px 24px; background-image:linear-gradient(45deg,rgba(255,255,255,.18) 25%,transparent 25%,transparent 50%,rgba(255,255,255,.18) 50%,rgba(255,255,255,.18) 75%,transparent 75%,transparent); animation:prog-stripe 1s linear infinite; }
+    @keyframes prog-stripe { from { background-position:0 0; } to { background-position:24px 0; } }
+    .prog-sub { margin-top:.32rem; font-size:.74rem; color:var(--muted); display:flex; justify-content:space-between; gap:.5rem; flex-wrap:wrap; }
     details { margin-top:1rem; border-top:1px solid var(--border); padding-top:.8rem; }
     summary { cursor:pointer; color:var(--muted); font-size:.85rem; }
   </style>
@@ -2419,6 +2713,34 @@ HTMLEOF
             </span>
           </dd>
         </dl>
+        <div id="prog-box" class="prog-box">
+          <div class="prog-row">
+            <div class="prog-head">
+              <span id="prog-title" class="prog-title">Session &amp; Reconnect Progress</span>
+              <span id="prog-val" class="prog-val">—</span>
+            </div>
+            <div class="prog-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="prog-track">
+              <div id="prog-fill" class="prog-fill muted" style="width:0%;"></div>
+            </div>
+            <div class="prog-sub">
+              <span id="prog-sub-left">Waiting for status...</span>
+              <span id="prog-sub-right"></span>
+            </div>
+          </div>
+          <div id="prog-budget-row" class="prog-row" style="display:none;">
+            <div class="prog-head">
+              <span id="prog-budget-title" class="prog-title">1-Hour Circuit Breaker Window</span>
+              <span id="prog-budget-val" class="prog-val">—</span>
+            </div>
+            <div class="prog-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="prog-budget-track">
+              <div id="prog-budget-fill" class="prog-fill warn" style="width:0%;"></div>
+            </div>
+            <div class="prog-sub">
+              <span id="prog-budget-left">Schedule: 30s → 60s → 2m → 5m → 10m → 15m → 30m → 45m → 60m</span>
+              <span id="prog-budget-right"></span>
+            </div>
+          </div>
+        </div>
         <div class="actions">
           <button id="btn-connect" type="button" class="btn-ok" onclick="reconnectVpn()">Connect</button>
           <button id="btn-disconnect" type="button" class="btn-danger" onclick="disconnectVpn()">Disconnect</button>
@@ -2519,6 +2841,162 @@ HTMLEOF
 
   <script>
     const CSRF_TOKEN = {{ csrf_token | tojson }};
+    let lastStatus = null;
+    let clockSkewSec = 0;
+    let zeroRefreshArmed = false;
+
+    function fmtDur(totalSec) {
+      const s = Math.max(0, Math.floor(totalSec || 0));
+      const d = Math.floor(s / 86400);
+      const h = Math.floor((s % 86400) / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      const sec = s % 60;
+      const parts = [];
+      if (d > 0) parts.push(d + "d");
+      if (h > 0 || d > 0) parts.push(h + "h");
+      if (m > 0 || h > 0 || d > 0) parts.push(m + "m");
+      parts.push(sec + "s");
+      return parts.join(" ");
+    }
+
+    function fmtLocalTime(epochSec) {
+      if (!epochSec) return "";
+      try {
+        return new Date(epochSec * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      } catch (e) {
+        return "";
+      }
+    }
+
+    function setBar(fillEl, trackEl, pct, cls) {
+      const clamped = Math.max(0, Math.min(100, pct));
+      fillEl.style.width = clamped.toFixed(1) + "%";
+      fillEl.className = "prog-fill " + cls;
+      if (trackEl) trackEl.setAttribute("aria-valuenow", String(Math.round(clamped)));
+    }
+
+    function renderProgressBars() {
+      if (!lastStatus) return;
+      const st = lastStatus;
+      const state = st.connection_state || (st.tunnel_up ? "connected" : "disconnected");
+      const now = (Date.now() / 1000) + clockSkewSec;
+
+      const titleEl = document.getElementById("prog-title");
+      const valEl = document.getElementById("prog-val");
+      const fillEl = document.getElementById("prog-fill");
+      const trackEl = document.getElementById("prog-track");
+      const subLeft = document.getElementById("prog-sub-left");
+      const subRight = document.getElementById("prog-sub-right");
+      const budgetRow = document.getElementById("prog-budget-row");
+
+      if (state === "connected") {
+        budgetRow.style.display = "none";
+        const sess = st.session || {};
+        const connAt = Number(sess.connected_at || 0);
+        const expAt = Number(sess.expires_at || 0);
+        const dur = Math.max(1, Number(sess.duration_sec || (expAt - connAt) || 43200));
+        const elapsed = connAt > 0 ? Math.max(0, now - connAt) : Number(st.uptime_seconds || 0);
+        const rem = expAt > 0 ? Math.max(0, expAt - now) : Math.max(0, dur - elapsed);
+        const pct = Math.min(100, Math.max(0, (elapsed / dur) * 100));
+        const cls = pct >= 95 ? "danger" : (pct >= 80 ? "warn" : "ok");
+        const srcLabel = sess.source === "server" ? "server timeout" : "est. 12h cycle";
+
+        titleEl.textContent = "Session Auto-Reset";
+        valEl.textContent = rem > 0 ? ("Resets in " + fmtDur(rem) + " (" + pct.toFixed(0) + "%)") : "Resetting now...";
+        setBar(fillEl, trackEl, pct, cls);
+        subLeft.textContent = "Elapsed " + fmtDur(elapsed) + " / " + fmtDur(dur) + " (" + srcLabel + ")";
+        subRight.textContent = expAt > 0 ? ("Auto-reset ~" + fmtLocalTime(expAt)) : "Auto-reconnect armed";
+        document.getElementById("st-uptime").textContent = fmtDur(elapsed);
+
+        if (rem <= 0 && zeroRefreshArmed) {
+          zeroRefreshArmed = false;
+          setTimeout(() => { refreshStatus(); refreshLogs(); }, 1500);
+        }
+      } else if (state === "connecting") {
+        const rp = st.reconnect_progress || {};
+        const started = Number(rp.wait_started_at || 0);
+        const total = Math.max(1, Number(rp.handshake_timeout_sec || 20));
+        const elapsed = started > 0 ? Math.max(0, now - started) : 0;
+        const pct = Math.min(98, Math.max(8, (elapsed / total) * 100));
+
+        titleEl.textContent = st.retry_index > 0
+          ? ("Reconnecting (Retry " + st.retry_index + " / " + st.max_retries + ")")
+          : "Connecting to VPN Gateway";
+        valEl.textContent = Math.min(total, Math.floor(elapsed)) + "s / " + total + "s";
+        setBar(fillEl, trackEl, pct, "accent striped");
+        subLeft.textContent = "Authenticating with TOTP & establishing tunnel...";
+        subRight.textContent = "Handshake timeout " + total + "s";
+
+        renderBudgetRow(st, now);
+      } else if (state === "backing_off") {
+        const rp = st.reconnect_progress || {};
+        const startTs = Number(rp.wait_started_at || 0);
+        const targetTs = Number(rp.next_retry_at || 0);
+        const total = Math.max(1, Number(rp.wait_total_sec || (targetTs - startTs) || 30));
+        const rem = targetTs > 0 ? Math.max(0, targetTs - now) : 0;
+        const pct = targetTs > 0 ? Math.min(100, Math.max(0, ((total - rem) / total) * 100)) : 0;
+
+        titleEl.textContent = "Waiting to Reconnect (Retry " + st.retry_index + " / " + st.max_retries + ")";
+        valEl.textContent = rem > 0 ? ("Next attempt in " + fmtDur(rem)) : "Retrying now...";
+        setBar(fillEl, trackEl, pct, "warn");
+        subLeft.textContent = st.last_error ? ("Last error: " + st.last_error) : "Connection lost; backoff active";
+        subRight.textContent = targetTs > 0 ? ("Next try at " + fmtLocalTime(targetTs)) : "";
+
+        const retryEl = document.getElementById("st-retry");
+        if (retryEl) {
+          retryEl.textContent = st.retry_index + " / " + st.max_retries + (rem > 0 ? (" · next in " + fmtDur(rem)) : " · retrying...");
+        }
+
+        renderBudgetRow(st, now);
+        if (rem <= 0 && zeroRefreshArmed) {
+          zeroRefreshArmed = false;
+          setTimeout(() => { refreshStatus(); refreshLogs(); }, 1200);
+        }
+      } else if (state === "halted") {
+        budgetRow.style.display = "none";
+        titleEl.textContent = "Circuit Breaker Halted";
+        valEl.textContent = "100% (Stopped)";
+        setBar(fillEl, trackEl, 100, "danger");
+        subLeft.textContent = "All automatic retries and watchdog stopped";
+        subRight.textContent = "Click Manual Reconnect to resume";
+      } else if (state === "disconnected") {
+        budgetRow.style.display = "none";
+        titleEl.textContent = "Session & Reconnect Progress";
+        valEl.textContent = "Idle";
+        setBar(fillEl, trackEl, 0, "muted");
+        subLeft.textContent = "Manually disconnected — no automatic retries";
+        subRight.textContent = "Click Connect to start";
+      } else {
+        budgetRow.style.display = "none";
+        titleEl.textContent = "Session & Reconnect Progress";
+        valEl.textContent = "Not Configured";
+        setBar(fillEl, trackEl, 0, "muted");
+        subLeft.textContent = "Save VPN credentials to start";
+        subRight.textContent = "";
+      }
+    }
+
+    function renderBudgetRow(st, now) {
+      const rp = st.reconnect_progress || {};
+      const budgetRow = document.getElementById("prog-budget-row");
+      const firstTs = Number(rp.first_failure_ts || 0);
+      const endTs = Number(rp.budget_end_ts || 0);
+      if (firstTs <= 0 || endTs <= firstTs) {
+        budgetRow.style.display = "none";
+        return;
+      }
+      budgetRow.style.display = "block";
+      const total = Math.max(1, endTs - firstTs);
+      const elapsed = Math.max(0, now - firstTs);
+      const rem = Math.max(0, endTs - now);
+      const pct = Math.min(100, Math.max(0, (elapsed / total) * 100));
+      const cls = pct >= 80 ? "danger" : "warn";
+
+      document.getElementById("prog-budget-val").textContent =
+        "Retry " + st.retry_index + "/" + st.max_retries + " · " + fmtDur(rem) + " left";
+      setBar(document.getElementById("prog-budget-fill"), document.getElementById("prog-budget-track"), pct, cls);
+      document.getElementById("prog-budget-right").textContent = "Hard stop at " + fmtLocalTime(endTs);
+    }
 
     function showBanner(msg, isErr) {
       const el = document.getElementById("banner");
@@ -2642,6 +3120,13 @@ HTMLEOF
           ? (st.wireguard_handshake.iso + " (" + st.wireguard_handshake.ago + ")")
           : st.wireguard_handshake.ago;
       }
+
+      lastStatus = st;
+      if (typeof st.server_now === "number" && st.server_now > 0) {
+        clockSkewSec = st.server_now - (Date.now() / 1000);
+      }
+      zeroRefreshArmed = true;
+      renderProgressBars();
     }
 
     async function refreshStatus() {
@@ -2858,6 +3343,7 @@ HTMLEOF
     refreshTotpCode();
     refreshLogs();
     setInterval(refreshStatus, 5000);
+    setInterval(renderProgressBars, 1000);
   </script>
 </body>
 </html>
@@ -3044,6 +3530,7 @@ main() {
   detect_network_defaults
 
   if [[ "${UPDATE_APP_ONLY}" == "1" ]]; then
+    ensure_modern_openconnect
     write_helper_scripts
     write_python_application
     install_systemd_units
@@ -3055,6 +3542,7 @@ main() {
 
   configure_sysctl
   install_packages
+  ensure_modern_openconnect
   prepare_directories
   generate_crypto_and_tls
   setup_python_venv
