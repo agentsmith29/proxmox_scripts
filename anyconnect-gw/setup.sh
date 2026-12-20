@@ -10,7 +10,7 @@ REPO_NAME="${REPO_NAME:-proxmox_scripts}"
 SUBDIR="anyconnect-gw"
 CT_REL="ct/anyconnect-gw.sh"
 INSTALL_REL="install/anyconnect-gw-install.sh"
-PINNED_SHA="64052528727fb5ba6fcd79ca50057de7b8720a62"
+PINNED_SHA="896f24cc1fb57365cbec7ce3efcac51108a2814b"
 RAW_BASE_URL="${RAW_BASE_URL:-https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}}"
 REF_OVERRIDE="${REF_OVERRIDE:-}"
 
