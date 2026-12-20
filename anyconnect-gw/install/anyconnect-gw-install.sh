@@ -1325,6 +1325,7 @@ def _run_openconnect_attempt(cfg: dict[str, Any], attempt_label: str) -> tuple[i
     oc_env = _build_openconnect_env(openconnect_bin, oc_ver)
     user_agent = (cfg.get("user_agent") or _DEFAULT_USER_AGENT).strip()
     version_string = (cfg.get("version_string") or _DEFAULT_VERSION_STRING).strip()
+    disable_dtls = bool(cfg.get("disable_dtls", True))
     cmd = [
         openconnect_bin,
         "--protocol=anyconnect",
@@ -1337,6 +1338,8 @@ def _run_openconnect_attempt(cfg: dict[str, Any], attempt_label: str) -> tuple[i
         "--user",
         username,
     ]
+    if disable_dtls:
+        cmd.append("--no-dtls")
 
     pass_fds: tuple[int, ...] = ()
     cfg_fd: int | None = None
@@ -1353,8 +1356,9 @@ def _run_openconnect_attempt(cfg: dict[str, Any], attempt_label: str) -> tuple[i
     cmd.append(server_uri)
 
     ver_str = f"v{oc_ver[0]}.{oc_ver[1]}" if oc_ver else "unknown"
+    transport = "CSTP/TLS-only" if disable_dtls else "DTLS+CSTP"
     print(
-        f"Starting OpenConnect {ver_str} ({attempt_label}) to {server_uri} "
+        f"Starting OpenConnect {ver_str} ({attempt_label}, {transport}) to {server_uri} "
         f"(user={username}, totp={'enabled' if totp_raw else 'disabled'})...",
         flush=True,
     )
@@ -2233,6 +2237,7 @@ def _safe_config_view(sess: dict[str, Any] | None = None) -> dict[str, Any]:
         "server_cert_pin": cfg.get("server_cert_pin", ""),
         "username": cfg.get("username", ""),
         "watchdog_target": cfg.get("watchdog_target", ""),
+        "disable_dtls": bool(cfg.get("disable_dtls", True)),
         "password_set": bool(cfg.get("password")),
         "totp_secret_set": bool(cfg.get("totp_secret")),
         "pending_totp_set": bool(sess and sess.get("pending_totp_secret")),
@@ -2403,6 +2408,7 @@ async def api_save_config(request: Request) -> JSONResponse:
     server_cert_pin = str(body.get("server_cert_pin", "")).strip()
     username = str(body.get("username", "")).strip()
     watchdog_target = str(body.get("watchdog_target", "")).strip()
+    disable_dtls = bool(body.get("disable_dtls", True))
     new_password = str(body.get("password", ""))
     new_totp = str(body.get("totp_secret", "")).strip()
 
@@ -2441,6 +2447,7 @@ async def api_save_config(request: Request) -> JSONResponse:
         "password": password,
         "totp_secret": totp_secret,
         "watchdog_target": watchdog_target,
+        "disable_dtls": disable_dtls,
     }
     encrypt_config(payload)
     sess.pop("pending_totp_secret", None)
@@ -2813,6 +2820,11 @@ HTMLEOF
           <label for="watchdog_target">Watchdog Target (internal host or DNS record)</label>
           <input id="watchdog_target" name="watchdog_target" type="text" placeholder="intranet.corp.local or 10.50.0.1" value="{{ config.watchdog_target }}">
 
+          <label style="display:flex;align-items:center;gap:.5rem;margin-top:.75rem;cursor:pointer;color:var(--text);font-size:.85rem;">
+            <input id="disable_dtls" name="disable_dtls" type="checkbox" style="width:auto;margin:0;" {{ 'checked' if config.disable_dtls else '' }}>
+            <span>Disable UDP DTLS (use TCP/TLS CSTP only — avoids DTLS 1.2 blackholes)</span>
+          </label>
+
           <div class="actions">
             <button id="btn-save-cfg" type="submit" class="btn-primary">Save &amp; Reconnect</button>
           </div>
@@ -3171,7 +3183,8 @@ HTMLEOF
         username: document.getElementById("username").value,
         password: document.getElementById("password").value,
         totp_secret: document.getElementById("totp_secret").value,
-        watchdog_target: document.getElementById("watchdog_target").value
+        watchdog_target: document.getElementById("watchdog_target").value,
+        disable_dtls: document.getElementById("disable_dtls").checked
       };
       const res = await fetch("/api/config", {
         method: "POST",
