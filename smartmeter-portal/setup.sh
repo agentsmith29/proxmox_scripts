@@ -10,9 +10,8 @@ REPO_NAME="${REPO_NAME:-proxmox_scripts}"
 SUBDIR="smartmeter-portal"
 CT_REL="ct/smartmeter-portal.sh"
 INSTALL_REL="install/smartmeter-portal-install.sh"
-# Pin to the immutable 40-character Git commit SHA once smartmeter-portal is committed.
 # Override for testing via: --ref <branch-or-sha>
-PINNED_SHA="${PINNED_SHA:-}"
+PINNED_SHA="${PINNED_SHA:-78dc92e23cab018ee11cf7715fc536501e67fc3c}"
 RAW_BASE_URL="${RAW_BASE_URL:-https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}}"
 REF_OVERRIDE="${REF_OVERRIDE:-}"
 
