@@ -11,7 +11,7 @@ SUBDIR="matterbridge-freeathome"
 CT_REL="ct/matterbridge-freeathome.sh"
 INSTALL_REL="install/matterbridge-freeathome-install.sh"
 # Override for testing via: --ref <branch-or-sha>
-PINNED_SHA="${PINNED_SHA:-deb8a02f4df07a7ed138f6c244ec10919ea57731}"
+PINNED_SHA="${PINNED_SHA:-a438a1d34e9d570e636974c1e045a28f93c1fd89}"
 RAW_BASE_URL="${RAW_BASE_URL:-https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}}"
 REF_OVERRIDE="${REF_OVERRIDE:-}"
 
