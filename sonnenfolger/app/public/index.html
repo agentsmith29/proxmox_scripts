@@ -1,0 +1,750 @@
+<!DOCTYPE html>
+<html lang="de" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sonnenfolger — free@home Solar Jalousie-Tracker</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="26" height="26" fill="none">
+            <circle cx="16" cy="16" r="6.5" fill="currentColor" opacity="0.95" />
+            <path d="M16 2.5v4M16 25.5v4M2.5 16h4M25.5 16h4M6.4 6.4l2.8 2.8M22.8 22.8l2.8 2.8M25.6 6.4l-2.8 2.8M9.2 22.8l-2.8 2.8" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <div>
+          <h1 id="hero-title">Sonnenfolger</h1>
+          <p id="hero-subtitle" class="muted">free@home Solar Jalousie- &amp; Lamellen-Tracker</p>
+        </div>
+      </div>
+
+      <div class="topbar-status">
+        <span class="chip" id="chip-sysap">SysAP: —</span>
+        <span class="chip" id="chip-weather">Wetter: —</span>
+        <span class="chip" id="chip-auto">Automatik: AUS</span>
+        <button class="btn btn-sm btn-secondary" id="btn-theme" title="Hell / Dunkel wechseln">◐</button>
+      </div>
+    </header>
+
+    <!-- Primary Navigation -->
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="live" role="tab" aria-selected="true">
+        ☀️ Live &amp; Kompass
+      </button>
+      <button class="tab" data-tab="map" role="tab" aria-selected="false">
+        🗺️ 1. Karte &amp; Jalousien <span class="tab-badge" id="badge-sides">0</span>
+      </button>
+      <button class="tab" data-tab="tracker" role="tab" aria-selected="false">
+        📈 2. 24h Tracker &amp; Regeln
+      </button>
+      <button class="tab" data-tab="settings" role="tab" aria-selected="false">
+        ⚙️ Einstellungen &amp; Logs <span class="tab-badge" id="badge-logs">0</span>
+      </button>
+    </nav>
+
+    <!-- Safety Alert Banner -->
+    <div id="safety-banner" class="alert-banner hidden" role="alert"></div>
+
+    <!-- Setup Callout Banner -->
+    <div id="setup-banner" class="setup-banner hidden">
+      <div>
+        <strong>Noch kein Haus-Umriss gezeichnet!</strong>
+        <span>Suche deine Adresse im Tab <b>1. Karte &amp; Jalousien</b>, zeichne dein Haus ein und ordne deine free@home Jalousien den Fassadenseiten zu.</span>
+      </div>
+      <button class="btn btn-sm btn-primary" data-jump="map">Jetzt einrichten →</button>
+    </div>
+
+    <!-- ========================================================= -->
+    <!-- TAB 1: LIVE DASHBOARD & SOLAR COMPASS                     -->
+    <!-- ========================================================= -->
+    <main class="tab-panel active" id="panel-live">
+      <!-- Master Control Strip -->
+      <section class="card control-strip">
+        <div class="control-strip-left">
+          <label class="switch-pill">
+            <input type="checkbox" id="toggle-auto-enabled" />
+            <span class="switch-track"></span>
+            <span class="switch-label">Automatik aktiv</span>
+          </label>
+          <label class="switch-pill" title="Dry-Run berechnet alle Ziele ohne Befehle an den SysAP zu senden">
+            <input type="checkbox" id="toggle-dry-run" checked />
+            <span class="switch-track"></span>
+            <span class="switch-label">Dry-Run (Vorschau)</span>
+          </label>
+          <label class="switch-pill switch-pill-test" title="Simuliert beliebige Daten, Uhrzeiten und Wetterbedingungen live im Dashboard">
+            <input type="checkbox" id="toggle-test-mode" />
+            <span class="switch-track"></span>
+            <span class="switch-label">🧪 Test-Modus</span>
+          </label>
+          <div class="inline-field">
+            <span>Saison:</span>
+            <select id="select-season-mode">
+              <option value="auto">Auto (Monat)</option>
+              <option value="summer">☀️ Sommer</option>
+              <option value="winter">❄️ Winter</option>
+              <option value="transition">🌤️ Übergang</option>
+            </select>
+          </div>
+          <span class="chip" id="chip-update-limit" title="Mindest-Abstand zwischen automatischen Fahrten pro Jalousie (in Einstellungen anpassbar)">⏱ Limit: 60 min</span>
+        </div>
+        <div class="control-strip-right">
+          <button class="btn btn-sm btn-secondary" id="btn-refresh-weather">Wetter aktualisieren</button>
+          <button class="btn btn-sm btn-secondary" id="btn-eval-preview">Neu berechnen</button>
+          <button class="btn btn-sm btn-primary" id="btn-apply-now" title="Sendet die berechneten Zielwerte jetzt an alle aktiven Jalousien">Jetzt anwenden</button>
+        </div>
+      </section>
+
+      <!-- Interactive Test Mode Panel (Date + Time Slider + Weather Simulation) -->
+      <section class="card test-mode-panel hidden" id="test-mode-panel">
+        <div class="test-mode-head">
+          <div class="test-mode-title-row">
+            <span class="badge badge-test">🧪 TEST-MODUS AKTIV</span>
+            <strong id="test-mode-badge">—</strong>
+          </div>
+          <div class="test-mode-head-actions">
+            <button class="btn btn-sm btn-primary" id="btn-test-apply-real" title="Fährt die echten SysAP-Jalousien einmalig auf die simulierten Test-Zielwerte">▶ Test-Zielwerte an Jalousien fahren</button>
+            <button class="btn btn-sm btn-secondary" id="btn-test-exit">✕ Live-Modus</button>
+          </div>
+        </div>
+
+        <div class="test-mode-controls">
+          <label class="inline-field">
+            <span>Datum:</span>
+            <input type="date" id="test-date-input" />
+          </label>
+          <div class="seg-group" id="test-date-presets">
+            <button type="button" class="seg-btn" data-test-date="today">Heute</button>
+            <button type="button" class="seg-btn" data-test-date="spring">21. Mär</button>
+            <button type="button" class="seg-btn" data-test-date="summer">21. Jun</button>
+            <button type="button" class="seg-btn" data-test-date="autumn">21. Sep</button>
+            <button type="button" class="seg-btn" data-test-date="winter">21. Dez</button>
+          </div>
+          <label class="inline-field">
+            <span>Wetter:</span>
+            <select id="test-weather-select">
+              <option value="sunny">☀️ Sonnig (Klarer Himmel)</option>
+              <option value="partly_cloudy">⛅ Teilweise bewölkt</option>
+              <option value="cloudy">☁️ Stark bewölkt</option>
+              <option value="rainy">🌧️ Regen</option>
+              <option value="auto">🔄 Auto (Echtzeit / Prognose)</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="test-slider-row">
+          <button type="button" class="btn btn-xs btn-secondary" id="btn-test-play" title="Tagesverlauf automatisch abspielen">▶ Play</button>
+          <button type="button" class="btn btn-xs btn-secondary" id="btn-test-minus15" title="15 Minuten zurück">-15m</button>
+          <input type="range" id="test-time-slider" min="0" max="1435" step="5" value="720" />
+          <button type="button" class="btn btn-xs btn-secondary" id="btn-test-plus15" title="15 Minuten vor">+15m</button>
+          <span class="test-time-readout" id="test-time-readout">12:00</span>
+        </div>
+
+        <div class="muted small">
+          Sonnenkompass, KPIs, Fassaden-Status und alle Jalousie-Zielwerte unten zeigen live den gewählten Test-Zeitpunkt. Echte Jalousien bleiben unberührt, bis du oben auf „an Jalousien fahren“ klickst.
+        </div>
+      </section>
+
+      <!-- KPI Cards -->
+      <section class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Sonnenstand (Azimut / Höhe)</div>
+          <div class="kpi-value" id="kpi-sun-pos">—</div>
+          <div class="kpi-sub" id="kpi-sun-times">Aufgang — · Untergang —</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Wetter &amp; Sonnenintensität</div>
+          <div class="kpi-value" id="kpi-weather-cond">—</div>
+          <div class="kpi-sub" id="kpi-weather-rad">DNI — W/m² · Wolken —%</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">free@home Wetterstation</div>
+          <div class="kpi-value" id="kpi-local-lux">—</div>
+          <div class="kpi-sub" id="kpi-local-meta">Kein lokaler Sensor</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Aktive Saison &amp; Jalousien</div>
+          <div class="kpi-value" id="kpi-active-blinds">—</div>
+          <div class="kpi-sub" id="kpi-active-season">Saison: —</div>
+        </div>
+      </section>
+
+      <!-- Main Live Grid: Solar Compass + Weather Details -->
+      <div class="live-grid">
+        <section class="card compass-card">
+          <div class="card-head">
+            <div>
+              <h2>Sonnenkompass &amp; Fassaden-Einstrahlung</h2>
+              <p class="muted" id="compass-subtitle">Ziehe den Zeitregler, um den gesamten Tagesverlauf live zu simulieren.</p>
+            </div>
+            <div class="seg-group" id="compass-date-presets">
+              <button class="seg-btn active" data-sim-date="today">Heute</button>
+              <button class="seg-btn" data-sim-date="summer">21. Jun</button>
+              <button class="seg-btn" data-sim-date="winter">21. Dez</button>
+            </div>
+          </div>
+
+          <div class="compass-stage">
+            <svg id="solar-compass-svg" viewBox="-190 -190 380 380" class="compass-svg" aria-label="Sonnenkompass"></svg>
+          </div>
+
+          <div class="scrubber-bar">
+            <button class="btn btn-sm btn-secondary" id="btn-scrub-now">Live</button>
+            <input type="range" id="live-time-scrubber" min="0" max="1435" step="5" value="720" />
+            <span class="scrubber-time" id="live-time-label">12:00</span>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Wetter- &amp; Strahlungsdaten (24h)</h2>
+              <p class="muted" id="weather-provider-label">—</p>
+            </div>
+            <a id="link-bergfex" class="btn btn-sm btn-secondary" href="https://www.bergfex.at/" target="_blank" rel="noopener">Bergfex ↗</a>
+          </div>
+
+          <div id="weather-hourly-strip" class="weather-hourly-strip"></div>
+
+          <div class="divider"></div>
+          <h3 class="sub-h3">Fassaden-Status (Live / Simulation)</h3>
+          <div id="live-sides-summary" class="sides-summary-list"></div>
+        </section>
+      </div>
+
+      <!-- Assigned Blinds Live Table -->
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Zugeordnete Jalousien &amp; Lamellen-Status</h2>
+            <p class="muted">Vergleich zwischen aktuellem SysAP-Istwert und berechnetem Zielwert (inkl. Anstellwinkel).</p>
+          </div>
+          <button class="btn btn-sm btn-secondary hidden" id="btn-clear-all-overrides">Alle manuellen Pausen löschen</button>
+        </div>
+        <div id="live-blinds-container" class="blinds-live-grid"></div>
+      </section>
+    </main>
+
+    <!-- ========================================================= -->
+    <!-- TAB 2: SETUP STEP 1 & 2 — MAP POLYGON & BLIND ASSIGNMENT  -->
+    <!-- ========================================================= -->
+    <main class="tab-panel" id="panel-map">
+      <div class="wizard-steps-bar">
+        <div class="wiz-step active"><span class="wiz-num">1</span> Adresse suchen &amp; Haus-Umriss frei auf der Karte zeichnen</div>
+        <div class="wiz-step active"><span class="wiz-num">2</span> Fassadenseite anklicken &amp; Jalousien zuordnen</div>
+        <div class="wiz-step"><span class="wiz-num">3</span> Im Tab <b>24h Tracker &amp; Regeln</b> Verhalten &amp; Kurven festlegen</div>
+      </div>
+
+      <!-- Address Search Bar -->
+      <section class="card map-search-card">
+        <form id="form-geocode" class="search-row">
+          <input type="text" id="input-address-search" placeholder="Adresse suchen (z.B. Stephansplatz 1, Wien) oder Google Maps Link / Koordinaten einfügen..." autocomplete="off" />
+          <button type="submit" class="btn btn-primary">Suchen</button>
+          <select id="select-map-layer" title="Kartenansicht">
+            <option value="google_hybrid">Satellit + Straßen (Google)</option>
+            <option value="google_sat">Satellit (Google)</option>
+            <option value="esri_sat">Satellit (Esri World)</option>
+            <option value="osm">Straßenkarte (OSM)</option>
+          </select>
+        </form>
+        <div id="geocode-results" class="geocode-results hidden"></div>
+      </section>
+
+      <div class="map-workspace">
+        <!-- Interactive Map -->
+        <section class="card map-card">
+          <div class="map-toolbar">
+            <div class="map-toolbar-left">
+              <button class="btn btn-sm btn-primary" id="btn-draw-start">✏️ Haus-Umriss zeichnen</button>
+              <button class="btn btn-sm btn-secondary hidden" id="btn-draw-finish">✓ Umriss fertigstellen</button>
+              <button class="btn btn-sm btn-secondary hidden" id="btn-draw-undo">↩ Letzter Punkt</button>
+              <button class="btn btn-sm btn-danger-outline" id="btn-draw-clear">Umriss löschen</button>
+            </div>
+            <div class="map-toolbar-right">
+              <span class="muted small" id="map-draw-hint">Klicke auf "Haus-Umriss zeichnen" und markiere alle Ecken deines Hauses.</span>
+              <button class="btn btn-sm btn-success" id="btn-save-geometry">💾 Umriss speichern</button>
+            </div>
+          </div>
+          <div id="house-map" class="house-map"></div>
+        </section>
+
+        <!-- Side Inspector & Blind Assignment -->
+        <section class="card side-inspector-card">
+          <div class="card-head">
+            <div>
+              <h2 id="map-side-title">Fassadenseiten &amp; Jalousien</h2>
+              <p class="muted" id="map-side-sub">Wähle eine farbige Hausseite auf der Karte oder in der Liste.</p>
+            </div>
+            <button class="btn btn-sm btn-secondary" id="btn-map-rediscover" title="Jalousien neu vom SysAP laden">↻ SysAP</button>
+          </div>
+
+          <div id="map-sides-pills" class="sides-pill-list"></div>
+
+          <div id="map-side-editor" class="side-editor hidden">
+            <div class="form-grid-2">
+              <label>
+                <span>Seitenname</span>
+                <input type="text" id="side-edit-name" maxlength="64" />
+              </label>
+              <label>
+                <span>Ausrichtung (Normalenvektor)</span>
+                <div class="inline-readonly">
+                  <strong id="side-edit-azimuth">—</strong>
+                  <button type="button" class="btn btn-xs btn-secondary" id="btn-side-flip-normal" title="Falls der Pfeil ins Haus statt nach außen zeigt">⇄ Pfeil umdrehen</button>
+                </div>
+              </label>
+              <label>
+                <span>Einfall-Sichtfeld (±°)</span>
+                <input type="number" id="side-edit-fov" min="20" max="90" step="1" />
+              </label>
+              <label>
+                <span>Min. Sonnenhöhe (°)</span>
+                <input type="number" id="side-edit-minelev" min="0" max="50" step="1" />
+              </label>
+              <label>
+                <span>Lamellen-Verhältnis (d/w)</span>
+                <input type="number" id="side-edit-slatratio" min="0.4" max="1.2" step="0.05" />
+              </label>
+              <label class="checkbox-inline">
+                <input type="checkbox" id="side-edit-enabled" checked />
+                <span>Seite aktiv verfolgen</span>
+              </label>
+            </div>
+
+            <div class="divider"></div>
+            <div class="blind-assign-head">
+              <strong>Zugeordnete free@home Jalousien (Mehrfachauswahl)</strong>
+              <span class="muted small" id="side-blind-count">0 ausgewählt</span>
+            </div>
+            <div id="side-blinds-checklist" class="blinds-checklist"></div>
+
+            <div class="form-actions">
+              <button type="button" class="btn btn-sm btn-secondary" id="btn-open-side-in-tracker">📈 24h Tracker öffnen →</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btn-save-side-assign">💾 Seite &amp; Jalousien speichern</button>
+            </div>
+          </div>
+
+          <div id="map-side-empty" class="empty-inline">
+            Zeichne zuerst den Umriss deines Hauses auf der Karte (mind. 3 Punkte) und klicke auf <b>Umriss speichern</b>. Danach kannst du jeder Seite beliebig viele Jalousien zuweisen.
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- ========================================================= -->
+    <!-- TAB 3: STEP 3 — SEASON RULES & 0-24h INTERACTIVE TRACKER  -->
+    <!-- ========================================================= -->
+    <main class="tab-panel" id="panel-tracker">
+      <section class="card tracker-header-bar">
+        <div class="tracker-selectors">
+          <label class="inline-field">
+            <span>Fassadenseite:</span>
+            <select id="tracker-side-select"></select>
+          </label>
+          <div class="seg-group" id="tracker-season-tabs">
+            <button class="seg-btn active" data-tr-season="summer">☀️ Sommer</button>
+            <button class="seg-btn" data-tr-season="winter">❄️ Winter</button>
+            <button class="seg-btn" data-tr-season="transition">🌤️ Übergang</button>
+          </div>
+          <div class="seg-group" id="tracker-date-tabs">
+            <button class="seg-btn active" data-tr-date="today">Heute</button>
+            <button class="seg-btn" data-tr-date="summer">21. Jun</button>
+            <button class="seg-btn" data-tr-date="winter">21. Dez</button>
+          </div>
+        </div>
+        <div class="tracker-actions">
+          <button class="btn btn-sm btn-secondary" id="btn-tracker-test-side">▶ Diese Seite jetzt testen</button>
+          <button class="btn btn-sm btn-primary" id="btn-tracker-save">💾 Regeln &amp; 24h-Kurve speichern</button>
+        </div>
+      </section>
+
+      <div id="tracker-empty-notice" class="card empty-state hidden">
+        <h3>Noch keine Fassadenseiten definiert</h3>
+        <p class="muted">Zeichne zuerst im Tab <b>1. Karte &amp; Jalousien</b> den Umriss deines Hauses ein.</p>
+        <button class="btn btn-primary" data-jump="map">Zur Karte wechseln →</button>
+      </div>
+
+      <div id="tracker-workspace" class="tracker-workspace">
+        <!-- Interactive 0-24h Graph Editor -->
+        <section class="card graph-card">
+          <div class="graph-toolbar">
+            <div class="graph-toolbar-left">
+              <div class="seg-group" id="curve-channel-tabs">
+                <button class="seg-btn active" data-curve-ch="slat">📐 Anstellwinkel (Lamelle %)</button>
+                <button class="seg-btn" data-curve-ch="position">🪟 Behanghöhe (Position %)</button>
+              </div>
+              <div class="seg-group" id="curve-tool-tabs">
+                <button class="seg-btn active" data-curve-tool="points" title="Klicken = Punkt hinzufügen, Ziehen = verschieben, Doppelklick = löschen">● Punkte bearbeiten</button>
+                <button class="seg-btn" data-curve-tool="freehand" title="Gedrückt halten und Kurve über 0–24h frei zeichnen">✏️ Freihand zeichnen</button>
+              </div>
+              <label class="inline-field">
+                <span>Kurve:</span>
+                <select id="curve-interp-select">
+                  <option value="linear">Linear (Linear Tracking)</option>
+                  <option value="smooth">Weich (Smooth)</option>
+                  <option value="step">Stufen (Step)</option>
+                </select>
+              </label>
+            </div>
+            <div class="graph-toolbar-right">
+              <span class="muted small" id="graph-hover-readout">00:00 – 24:00 · Klicke/ziehe auf dem Graphen</span>
+            </div>
+          </div>
+
+          <div class="preset-strip">
+            <span class="muted small">Vorlagen (auf diese Fassade berechnet):</span>
+            <button class="btn btn-xs btn-secondary" data-preset="summer_cutoff">☀️ Sommer Cut-Off</button>
+            <button class="btn btn-xs btn-secondary" data-preset="summer_close">🔒 Sommer Voll-Zu</button>
+            <button class="btn btn-xs btn-secondary" data-preset="winter_slat_track">❄️ Winter Anstellwinkel-Tracking</button>
+            <button class="btn btn-xs btn-secondary" data-preset="linear_sun_track">📐 Linear Tracking</button>
+            <button class="btn btn-xs btn-secondary" data-preset="daylight_open">🌤️ Tag offen / Nacht zu</button>
+          </div>
+
+          <div class="graph-canvas-wrap">
+            <canvas id="tracker-canvas" width="1100" height="380"></canvas>
+          </div>
+
+          <div class="graph-legend">
+            <span><i class="dot dot-pos"></i> Behanghöhe (0% offen → 100% geschlossen)</span>
+            <span><i class="dot dot-slat"></i> Anstellwinkel / Lamelle (0% waagrecht → 100% zu)</span>
+            <span><i class="dot dot-sun"></i> Fassaden-Sonnenintensität (W/m²)</span>
+            <span><i class="dot dot-sim"></i> Effektives berechnetes Ergebnis (inkl. Modus &amp; Wetter)</span>
+          </div>
+        </section>
+
+        <!-- Behavior Mode & Weather Intensity Rules -->
+        <div class="rules-grid">
+          <section class="card">
+            <h2>Verhaltensmodus für diese Saison</h2>
+            <p class="muted" id="tracker-side-caps">—</p>
+
+            <div class="mode-cards" id="tracker-mode-cards">
+              <label class="mode-card">
+                <input type="radio" name="rule-mode" value="fully_open" />
+                <div>
+                  <strong>🌤️ Vollständig öffnen</strong>
+                  <span>Behänge bleiben offen (0%), kein Schließen bei Sonne.</span>
+                </div>
+              </label>
+              <label class="mode-card">
+                <input type="radio" name="rule-mode" value="closed_slat_tracking" />
+                <div>
+                  <strong>📐 Geschlossen lassen &amp; Anstellwinkel nachführen</strong>
+                  <span>Behang unten, nur Lamellenwinkel folgt der Sonne (ideal für Winter &amp; Blendschutz).</span>
+                </div>
+              </label>
+              <label class="mode-card">
+                <input type="radio" name="rule-mode" value="fully_closed" />
+                <div>
+                  <strong>🔒 Bei Sonne vollständig schließen</strong>
+                  <span>Maximaler Hitzeschutz im Sommer (Behang 100% + Lamellen 100% zu).</span>
+                </div>
+              </label>
+              <label class="mode-card">
+                <input type="radio" name="rule-mode" value="custom_24h" />
+                <div>
+                  <strong>📈 Freier 0–24h Graph-Tracker</strong>
+                  <span>Folgt direkt deiner oben gezeichneten 24h-Behang- und Lamellenkurve.</span>
+                </div>
+              </label>
+            </div>
+
+            <div id="slat-strategy-box" class="sub-box">
+              <label>
+                <span>Anstellwinkel-Strategie (für Jalousien mit Lamellen)</span>
+                <select id="rule-slat-strategy">
+                  <option value="cutoff">Cut-Off Blendschutz (exakter Einfallswinkel — blockt Sonne, max. Ausblick)</option>
+                  <option value="solar_gain">Winter-Sonnennachführung (Behang bleibt zu, Lamellen folgen dem Sonnenstrahl)</option>
+                  <option value="linear">Lineare Nachführung (linear mit Sonnenhöhe zwischen Min &amp; Max %)</option>
+                  <option value="custom_curve">Eigene gezeichnete 24h-Lamellenkurve</option>
+                </select>
+              </label>
+
+              <div class="form-grid-3" id="slat-params-row">
+                <label>
+                  <span>Behanghöhe (%)</span>
+                  <input type="number" id="rule-closed-pos" min="0" max="100" step="5" value="100" />
+                </label>
+                <label>
+                  <span>Linear Min Lamelle (%)</span>
+                  <input type="number" id="rule-linear-min" min="0" max="100" step="5" value="10" />
+                </label>
+                <label>
+                  <span>Linear Max Lamelle (%)</span>
+                  <input type="number" id="rule-linear-max" min="0" max="100" step="5" value="85" />
+                </label>
+              </div>
+
+              <label>
+                <span>Verhalten für Behänge OHNE Anstellwinkel (z.B. Dachfenster / Rollladen)</span>
+                <select id="rule-nonslat-fallback">
+                  <option value="fully_open">Vollständig geöffnet lassen (0%)</option>
+                  <option value="fully_closed">Vollständig schließen (100%)</option>
+                  <option value="position_only">Nur Behanghöhe aus Kurve übernehmen</option>
+                </select>
+              </label>
+            </div>
+          </section>
+
+          <section class="card">
+            <h2>Wetter- &amp; Intensitätsregeln</h2>
+            <p class="muted">Steuert, wie Wolken, Nebel, Regen und Strahlungsintensität (W/m²) diese Seite beeinflussen.</p>
+
+            <div class="form-stack">
+              <label class="checkbox-field">
+                <input type="checkbox" id="rule-respect-weather" checked />
+                <span>Wetter &amp; Sonnenintensität berücksichtigen (bei Nebel/Regen/Wolken anpassen)</span>
+              </label>
+
+              <label>
+                <span>Mindest-Einstrahlung auf diese Fassade (W/m²)</span>
+                <input type="number" id="rule-min-irradiance" min="0" max="1000" step="20" value="200" />
+              </label>
+
+              <label>
+                <span>Verhalten bei Bewölkung / Nebel / Regen oder wenn Sonne nicht auf Fassade trifft</span>
+                <select id="rule-cloudy-action">
+                  <option value="open">Behänge vollständig öffnen (0% — max. Tageslicht)</option>
+                  <option value="horizontal_slats">Behang unten lassen, Lamellen waagrecht stellen (0%)</option>
+                  <option value="keep_curve">24h-Kurve / Zustand unverändert beibehalten</option>
+                </select>
+              </label>
+
+              <div class="divider"></div>
+              <h3>Slat Cross-Section Vorschau (Anstellwinkel)</h3>
+              <div class="slat-preview-box">
+                <svg id="slat-preview-svg" viewBox="0 0 220 120" width="220" height="120"></svg>
+                <div class="slat-preview-meta" id="slat-preview-meta">
+                  <div><strong>Behang:</strong> <span id="prev-pos-val">—</span></div>
+                  <div><strong>Anstellwinkel:</strong> <span id="prev-slat-val">—</span></div>
+                  <div><strong>Einfallswinkel θ:</strong> <span id="prev-inc-val">—</span></div>
+                  <div><strong>Profilwinkel Ω:</strong> <span id="prev-prof-val">—</span></div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </main>
+
+    <!-- ========================================================= -->
+    <!-- TAB 4: SETTINGS, SYSAP LOGIN & LIVE LOGS                  -->
+    <!-- ========================================================= -->
+    <main class="tab-panel" id="panel-settings">
+      <div class="settings-grid">
+        <!-- SysAP Login -->
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>free@home SysAP 2.0 Login</h2>
+              <p class="muted">Direkt übernommen aus Matterbridge — Local API v1 REST + WebSocket.</p>
+            </div>
+            <span class="chip" id="settings-sysap-chip">—</span>
+          </div>
+          <form id="form-sysap" class="form-grid-2">
+            <label>
+              <span>SysAP IP / Host</span>
+              <input type="text" id="input-sysap-host" required />
+            </label>
+            <label>
+              <span>Protokoll</span>
+              <select id="input-sysap-protocol">
+                <option value="http">HTTP</option>
+                <option value="https">HTTPS</option>
+              </select>
+            </label>
+            <label>
+              <span>Port</span>
+              <input type="number" id="input-sysap-port" min="1" max="65535" value="80" />
+            </label>
+            <label>
+              <span>Fallback Poll (Sek.)</span>
+              <input type="number" id="input-sysap-poll" min="30" max="3600" value="300" />
+            </label>
+            <label class="form-full">
+              <span>Local API Benutzername (UUID)</span>
+              <input type="text" id="input-sysap-user" required />
+            </label>
+            <label class="form-full">
+              <span>Passwort (leer lassen um bestehendes zu behalten)</span>
+              <input type="password" id="input-sysap-pass" placeholder="••••••••" />
+            </label>
+            <div class="form-actions form-full">
+              <button type="button" class="btn btn-sm btn-secondary" id="btn-test-sysap">Verbindung testen</button>
+              <button type="button" class="btn btn-sm btn-secondary" id="btn-rediscover-sysap">Jalousien neu einlesen</button>
+              <button type="submit" class="btn btn-sm btn-primary">Speichern &amp; verbinden</button>
+            </div>
+          </form>
+          <div id="sysap-test-result" class="test-result hidden"></div>
+        </section>
+
+        <!-- Weather & Google Maps Settings -->
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Wetterquelle &amp; Google Maps</h2>
+              <p class="muted">Internet-Sonneneinstrahlung (Open-Meteo / GeoSphere Austria) + lokaler Dachsensor.</p>
+            </div>
+          </div>
+          <form id="form-weather" class="form-grid-2">
+            <label class="form-full">
+              <span>Wetter- &amp; Strahlungsquelle</span>
+              <select id="input-weather-provider">
+                <option value="open-meteo-local">Open-Meteo (ICON/GeoSphere) + free@home Dachsensor (Empfohlen)</option>
+                <option value="open-meteo">Nur Open-Meteo (GeoSphere / ICON-D2 / ECMWF)</option>
+                <option value="geosphere-open-meteo">GeoSphere Austria TAWES Station + Open-Meteo Prognose</option>
+              </select>
+            </label>
+            <label>
+              <span>Aktualisierung (Min.)</span>
+              <input type="number" id="input-weather-refresh" min="5" max="120" value="15" />
+            </label>
+            <label>
+              <span>GeoSphere Station ID</span>
+              <input type="text" id="input-geosphere-station" placeholder="11035 (Wien Hohe Warte)" />
+            </label>
+            <label>
+              <span>Bewölkungsgrenze (%)</span>
+              <input type="number" id="input-cloudy-pct" min="20" max="100" value="75" />
+            </label>
+            <label>
+              <span>Dachsensor Sonnig ab (lx)</span>
+              <input type="number" id="input-lux-sunny" min="1000" max="100000" step="1000" value="25000" />
+            </label>
+            <label class="checkbox-field form-full">
+              <input type="checkbox" id="input-use-local-lux" checked />
+              <span>Lokalen free@home Helligkeitssensor (Lux) für sofortige Wolkenreaktion einmischen</span>
+            </label>
+            <label class="form-full">
+              <span>Bergfex Wetter-URL (Direktlink für deinen Ort)</span>
+              <input type="url" id="input-bergfex-url" placeholder="https://www.bergfex.at/sommer/wien/wetter/" />
+            </label>
+            <label class="form-full">
+              <span>Optionaler Google Maps API Key (leer = kostenlose Satellitenkarte + Suche)</span>
+              <input type="password" id="input-gmaps-key" placeholder="Optional — AIza..." />
+            </label>
+            <div class="form-actions form-full">
+              <button type="submit" class="btn btn-sm btn-primary">Wetter &amp; Karte speichern</button>
+            </div>
+          </form>
+        </section>
+
+        <!-- Safety & Automation Settings -->
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Schutzfunktionen &amp; Automatik-Parameter</h2>
+              <p class="muted">Windschutz, Frostschutz, Hysterese und manuelle Pause.</p>
+            </div>
+          </div>
+          <form id="form-automation" class="form-grid-2">
+            <label>
+              <span>Min. Jalousie-Update-Intervall (Min.)</span>
+              <input type="number" id="input-min-update-min" min="0" max="360" value="60" title="Begrenzt automatische Fahrten pro Jalousie (z.B. 60 Min. verhindert häufiges Nachregeln). Wind-/Regenschutz und manuelle Buttons umgehen das Limit." />
+            </label>
+            <label>
+              <span>Prüfintervall / Sensor-Check (Sek.)</span>
+              <input type="number" id="input-eval-sec" min="15" max="600" value="60" />
+            </label>
+            <label>
+              <span>Min. Änderung / Deadband (%)</span>
+              <input type="number" id="input-deadband" min="1" max="30" value="5" />
+            </label>
+            <label>
+              <span>Wolken-Hysterese (Min.)</span>
+              <input type="number" id="input-hysteresis" min="0" max="60" value="10" />
+            </label>
+            <label>
+              <span>Pause nach manueller Bedienung (Min.)</span>
+              <input type="number" id="input-manual-pause" min="0" max="480" value="45" />
+            </label>
+            <label>
+              <span>Windschutz-Limit (km/h)</span>
+              <input type="number" id="input-wind-limit" min="15" max="120" value="45" />
+            </label>
+            <label class="checkbox-inline">
+              <input type="checkbox" id="input-wind-protect" checked />
+              <span>Windschutz (bei Sturm öffnen)</span>
+            </label>
+            <label class="checkbox-inline">
+              <input type="checkbox" id="input-rain-protect" />
+              <span>Regenschutz (bei Regen öffnen)</span>
+            </label>
+            <label class="checkbox-inline">
+              <input type="checkbox" id="input-frost-protect" checked />
+              <span>Frostschutz (Motor blockieren)</span>
+            </label>
+            <label class="checkbox-inline form-full">
+              <input type="checkbox" id="input-night-close" />
+              <span>Nachts automatisch schließen (in Automatik-Modi)</span>
+            </label>
+            <div class="form-actions form-full">
+              <button type="submit" class="btn btn-sm btn-primary">Automatik-Parameter speichern</button>
+            </div>
+          </form>
+        </section>
+
+        <!-- Per-Blind Calibration -->
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Jalousien-Kalibrierung &amp; Schutz</h2>
+              <p class="muted">Deaktiviere defekte Behänge oder invertiere Position/Lamellen pro Kanal.</p>
+            </div>
+          </div>
+          <div class="table-scroll">
+            <table class="cal-table">
+              <thead>
+                <tr>
+                  <th>Jalousie</th>
+                  <th>Lamelle</th>
+                  <th>Deaktiviert</th>
+                  <th>Inv. Höhe</th>
+                  <th>Inv. Lamelle</th>
+                </tr>
+              </thead>
+              <tbody id="calibration-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
+      <!-- Live Logs -->
+      <section class="card logs-card">
+        <div class="logs-toolbar">
+          <div class="logs-toolbar-left">
+            <label class="inline-field">
+              <span>Level:</span>
+              <select id="log-level-select">
+                <option value="debug">DEBUG</option>
+                <option value="info" selected>INFO</option>
+                <option value="warn">WARN</option>
+                <option value="error">ERROR</option>
+              </select>
+            </label>
+            <input type="search" id="log-search" placeholder="Logs durchsuchen..." />
+          </div>
+          <div class="logs-toolbar-right">
+            <label class="checkbox-inline">
+              <input type="checkbox" id="log-autoscroll" checked />
+              <span>Auto-Scroll</span>
+            </label>
+            <button class="btn btn-sm btn-danger-outline" id="btn-clear-logs">Leeren</button>
+          </div>
+        </div>
+        <div id="logs-viewport" class="logs-viewport"></div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

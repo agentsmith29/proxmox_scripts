@@ -1,0 +1,25 @@
+{
+  "name": "sonnenfolger",
+  "version": "1.0.0",
+  "description": "Solar Blind & Slat Tracker (Sonnenfolger) for ABB / Busch-Jaeger free@home with Satellite Map Polygon Setup, Weather Intensity & 0-24h Curve Editor",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "tsx src/index.ts",
+    "test": "node --import tsx --test --test-force-exit tests/*.test.ts"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/ws": "^8.18.1",
+    "tsx": "^4.19.2",
+    "typescript": "^5.8.2"
+  }
+}
