@@ -10,9 +10,8 @@ REPO_NAME="${REPO_NAME:-proxmox_scripts}"
 SUBDIR="matterbridge-freeathome"
 CT_REL="ct/matterbridge-freeathome.sh"
 INSTALL_REL="install/matterbridge-freeathome-install.sh"
-# Pin to the immutable 40-character Git commit SHA once matterbridge-freeathome is committed.
 # Override for testing via: --ref <branch-or-sha>
-PINNED_SHA="${PINNED_SHA:-}"
+PINNED_SHA="${PINNED_SHA:-deb8a02f4df07a7ed138f6c244ec10919ea57731}"
 RAW_BASE_URL="${RAW_BASE_URL:-https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}}"
 REF_OVERRIDE="${REF_OVERRIDE:-}"
 
