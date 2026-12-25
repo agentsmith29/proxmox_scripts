@@ -1,0 +1,28 @@
+{
+  "name": "matterbridge-freeathome",
+  "version": "1.0.0",
+  "description": "Self-hosted Matter Bridge & Web UI for ABB / Busch-Jaeger free@home System Access Point 2.0 (Local API)",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "tsx src/index.ts",
+    "test": "node --import tsx --test --test-force-exit tests/*.test.ts"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@matter/main": "^0.15.0",
+    "qrcode": "^1.5.4",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/qrcode": "^1.5.5",
+    "@types/ws": "^8.18.1",
+    "tsx": "^4.19.2",
+    "typescript": "^5.8.2"
+  }
+}

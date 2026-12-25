@@ -1,0 +1,793 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>free@home Matter Bridge</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="bg-glow" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <!-- Top Hero Bar -->
+    <header class="hero">
+      <div class="hero-left">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="14" cy="6" r="3" />
+            <circle cx="6.5" cy="19.5" r="3" />
+            <circle cx="21.5" cy="19.5" r="3" />
+            <path d="M14 9v5m0 0-5 3.5m5-3.5 5 3.5" />
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title-row">
+            <h1 id="hero-title">free@home Matter Bridge</h1>
+            <span class="version-chip">v1.0</span>
+          </div>
+          <p class="hero-subtitle" id="hero-subtitle">ABB / Busch-Jaeger Local API → Native Multi-Admin Matter Bridge</p>
+        </div>
+      </div>
+
+      <div class="hero-right">
+        <div class="status-pills">
+          <button class="status-pill" id="pill-sysap" data-tab-jump="sysap" title="Click to configure SysAP">
+            <span class="dot"></span>
+            <span class="pill-label">SysAP: <strong id="pill-sysap-text">Checking...</strong></span>
+          </button>
+          <button class="status-pill" id="pill-matter" data-tab-jump="pairing" title="Click to view Matter pairing">
+            <span class="dot"></span>
+            <span class="pill-label">Matter: <strong id="pill-matter-text">Starting...</strong></span>
+          </button>
+        </div>
+
+        <div class="hero-actions">
+          <button class="btn btn-secondary" id="btn-rediscover" title="Re-scan all channels from SysAP">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+              <path d="M3 3v5h5" />
+              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+              <path d="M16 16h5v5" />
+            </svg>
+            <span>Re-discover</span>
+          </button>
+          <button class="btn btn-icon" id="btn-theme" title="Toggle dark/light theme" aria-label="Toggle theme">
+            <svg id="icon-theme-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="4" /><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+            </svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Onboarding Banner (shown when SysAP is unconfigured) -->
+    <section class="banner banner-warn hidden" id="banner-unconfigured">
+      <div class="banner-body">
+        <strong>Connect your free@home System Access Point 2.0</strong>
+        <span>Enter your SysAP IP address and Local API UUID credentials to auto-discover all rooms and devices.</span>
+      </div>
+      <button class="btn btn-primary" data-tab-jump="sysap">Configure SysAP</button>
+    </section>
+
+    <!-- Matter Controller Watchdog Banner (shown when commissioned but 0 hubs subscribed) -->
+    <section class="banner banner-warn hidden" id="banner-no-controllers">
+      <div class="banner-body">
+        <strong>No Matter Home Hub currently connected</strong>
+        <span id="banner-no-controllers-text">No Apple Home / Home Assistant controller has an active subscription.</span>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn btn-primary" id="btn-banner-reannounce">Re-announce mDNS</button>
+        <button class="btn btn-secondary" data-tab-jump="pairing">View Sessions</button>
+      </div>
+    </section>
+
+    <!-- Navigation Tabs -->
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="devices" role="tab" aria-selected="true">
+        <span>Devices &amp; Mapping</span>
+        <span class="tab-badge" id="tab-badge-devices">0</span>
+      </button>
+      <button class="tab" data-tab="floorplan" role="tab" aria-selected="false">
+        <span>Floorplan</span>
+        <span class="tab-badge" id="tab-badge-floorplan">0 on</span>
+      </button>
+      <button class="tab" data-tab="pairing" role="tab" aria-selected="false">
+        <span>Matter Pairing &amp; Fabrics</span>
+        <span class="tab-badge" id="tab-badge-fabrics">0</span>
+      </button>
+      <button class="tab" data-tab="sysap" role="tab" aria-selected="false">
+        <span>SysAP Connection</span>
+      </button>
+      <button class="tab" data-tab="mcp" role="tab" aria-selected="false">
+        <span>MCP Server</span>
+        <span class="tab-badge" id="tab-badge-mcp">0</span>
+      </button>
+      <button class="tab" data-tab="logs" role="tab" aria-selected="false">
+        <span>Live Logs</span>
+        <span class="tab-badge" id="tab-badge-logs">0</span>
+      </button>
+    </nav>
+
+    <!-- TAB 1: DEVICES & MAPPING -->
+    <main class="tab-panel active" id="panel-devices">
+      <section class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Bridged to Matter</div>
+          <div class="kpi-value accent-online" id="kpi-bridged">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Reassigned / Custom</div>
+          <div class="kpi-value accent-primary" id="kpi-reassigned">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Excluded Actuators</div>
+          <div class="kpi-value accent-muted" id="kpi-excluded">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Unresponsive / Offline</div>
+          <div class="kpi-value accent-danger" id="kpi-unresponsive">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Total SysAP Channels</div>
+          <div class="kpi-value" id="kpi-total">0</div>
+        </div>
+      </section>
+
+      <section class="toolbar">
+        <div class="search-wrap">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" />
+          </svg>
+          <input type="search" id="filter-search" placeholder="Search devices, rooms, serials, FIDs..." />
+        </div>
+        <select id="filter-room" aria-label="Filter by room">
+          <option value="">All Rooms</option>
+        </select>
+        <select id="filter-type" aria-label="Filter by Matter device type">
+          <option value="">All Matter Types</option>
+          <option value="light">Light</option>
+          <option value="dimmable_light">Dimmable Light</option>
+          <option value="outlet">Outlet / Plug</option>
+          <option value="switch">Switch</option>
+          <option value="pump">Pump</option>
+          <option value="fan">Fan</option>
+          <option value="window_covering">Blind / Shutter</option>
+          <option value="thermostat">Thermostat</option>
+          <option value="contact_sensor">Contact Sensor</option>
+          <option value="temperature_sensor">Temperature Sensor</option>
+          <option value="occupancy_sensor">Motion Sensor</option>
+          <option value="illuminance_sensor">Brightness Sensor</option>
+          <option value="excluded">Excluded / Hidden</option>
+        </select>
+        <label class="checkbox-pill">
+          <input type="checkbox" id="filter-group-rooms" checked />
+          <span>Group by room</span>
+        </label>
+        <label class="checkbox-pill" id="wrap-subgroup-type">
+          <input type="checkbox" id="filter-subgroup-type" checked />
+          <span>Subgroup by type</span>
+        </label>
+        <label class="checkbox-pill">
+          <input type="checkbox" id="filter-cluster-devices" checked />
+          <span>Cluster grouped devices</span>
+        </label>
+        <label class="checkbox-pill">
+          <input type="checkbox" id="filter-show-hidden" />
+          <span id="label-show-hidden">Show hidden (0)</span>
+        </label>
+        <label class="checkbox-pill">
+          <input type="checkbox" id="filter-show-all" />
+          <span>Show wall buttons &amp; auxiliary</span>
+        </label>
+        <button class="btn btn-sm btn-secondary" id="btn-select-visible" title="Select all currently visible cards">Select visible</button>
+        <button class="btn btn-sm btn-secondary hidden" id="btn-select-unassigned" title="Select all devices without a room assigned in free@home">Select unassigned</button>
+      </section>
+
+      <!-- Sticky Batch Action Bar -->
+      <section class="batch-bar hidden" id="batch-bar" aria-live="polite">
+        <div class="batch-bar-left">
+          <span class="batch-count"><strong id="batch-count">0</strong> selected</span>
+          <span class="batch-hint">Tip: Shift+Click for range</span>
+        </div>
+        <div class="batch-bar-actions">
+          <button class="btn btn-sm btn-danger-outline" id="btn-batch-hide">Hide from Matter</button>
+          <button class="btn btn-sm btn-primary" id="btn-batch-unhide">Unhide / Restore</button>
+          <div class="batch-reassign-group">
+            <input type="text" id="batch-room-input" list="rooms-datalist" placeholder="Room name..." aria-label="Assign room" />
+            <datalist id="rooms-datalist"></datalist>
+            <button class="btn btn-sm btn-secondary" id="btn-batch-room">Move to Room</button>
+          </div>
+          <div class="batch-reassign-group">
+            <button class="btn btn-sm btn-secondary" id="btn-batch-group" title="Cluster selected devices into one expandable UI card">Group</button>
+            <button class="btn btn-sm btn-secondary" id="btn-batch-ungroup" title="Remove custom cluster grouping">Ungroup</button>
+          </div>
+          <div class="batch-reassign-group">
+            <select id="batch-reassign-type" aria-label="Batch reassign type">
+              <option value="outlet">Outlet / Plug</option>
+              <option value="pump">Pump</option>
+              <option value="switch">Switch</option>
+              <option value="fan">Fan</option>
+              <option value="light">Light</option>
+              <option value="dimmable_light">Dimmable Light</option>
+              <option value="excluded">Excluded (Hidden)</option>
+            </select>
+            <button class="btn btn-sm btn-secondary" id="btn-batch-reassign">Reassign</button>
+          </div>
+          <button class="btn btn-sm btn-secondary" id="btn-batch-clear">Clear</button>
+        </div>
+      </section>
+
+      <section id="devices-container" class="devices-root"></section>
+
+      <div id="devices-empty" class="empty-state hidden">
+        <h3 id="devices-empty-title">No devices discovered yet</h3>
+        <p id="devices-empty-desc">Configure your SysAP 2.0 Local API connection to automatically load all free@home channels.</p>
+      </div>
+    </main>
+
+    <!-- TAB 1B: INTERACTIVE 2D / 3D FLOORPLAN -->
+    <main class="tab-panel" id="panel-floorplan">
+      <section class="fp-top-bar">
+        <div class="fp-summary-strip" id="fp-summary-strip"></div>
+        <div class="fp-top-actions">
+          <span class="chip" id="fp-source-badge">Default Blueprint</span>
+          <a class="btn btn-sm btn-secondary" href="/api/floorplan/export?format=dxf" download title="Download current multipage floorplan as an editable 2D CAD .DXF file">
+            Export .DXF
+          </a>
+          <button class="btn btn-sm btn-primary" data-fp-action="open-cad-modal" title="Upload a multipage 2D CAD file (.dxf, .svg, or .json) to update the floorplan">
+            Upload 2D CAD
+          </button>
+        </div>
+      </section>
+
+      <section class="fp-toolbar">
+        <div class="fp-seg-group" role="group" aria-label="Floorplan View Mode">
+          <button class="fp-seg-btn active" data-fp-mode="2d">2D Plan</button>
+          <button class="fp-seg-btn" data-fp-mode="3d">3D Multilayer</button>
+        </div>
+
+        <div class="fp-seg-group fp-floor-pills" id="fp-floor-pills" role="group" aria-label="Select Floor"></div>
+
+        <div class="fp-toolbar-right">
+          <label class="checkbox-pill">
+            <input type="checkbox" id="fp-toggle-dims" checked />
+            <span>Dimensions (cm)</span>
+          </label>
+          <label class="checkbox-pill">
+            <input type="checkbox" id="fp-toggle-off" checked />
+            <span>Show Off Devices</span>
+          </label>
+        </div>
+      </section>
+
+      <section class="fp-3d-controls hidden" id="fp-3d-controls">
+        <div class="fp-3d-presets">
+          <span class="meta-k">3D View:</span>
+          <button class="btn btn-sm btn-secondary" data-fp-cam="iso">Isometric</button>
+          <button class="btn btn-sm btn-secondary" data-fp-cam="front">Front</button>
+          <button class="btn btn-sm btn-secondary" data-fp-cam="right">Right</button>
+          <button class="btn btn-sm btn-secondary" data-fp-cam="top">Top Tilt</button>
+        </div>
+        <label class="fp-spread-wrap">
+          <span>Layer Spread</span>
+          <input type="range" id="fp-3d-spread" min="55" max="230" value="135" />
+        </label>
+      </section>
+
+      <section class="fp-workspace">
+        <div class="fp-stage fp-stage-2d is-multi" id="fp-stage"></div>
+        <aside class="card fp-inspector" id="fp-inspector" aria-live="polite"></aside>
+      </section>
+    </main>
+
+    <!-- TAB 2: MATTER PAIRING & FABRICS -->
+    <main class="tab-panel" id="panel-pairing">
+      <div class="two-col">
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Matter Pairing &amp; Multi-Admin</h2>
+              <p class="muted">Scan with Apple Home, Home Assistant, Google Home, or Alexa.</p>
+            </div>
+            <span class="chip" id="matter-window-chip">Offline</span>
+          </div>
+
+          <div class="pairing-layout">
+            <div class="qr-frame" id="matter-qr-box">
+              <div class="muted">Loading QR...</div>
+            </div>
+
+            <div class="pairing-details">
+              <div class="code-box">
+                <span class="code-label">11-Digit Manual Pairing Code</span>
+                <div class="code-value-row">
+                  <code id="matter-manual-code">—</code>
+                  <button class="btn btn-sm btn-secondary" id="btn-copy-manual">Copy</button>
+                </div>
+              </div>
+
+              <div class="code-box">
+                <span class="code-label">QR Payload</span>
+                <div class="code-value-row">
+                  <code class="small-code" id="matter-qr-code">—</code>
+                  <button class="btn btn-sm btn-secondary" id="btn-copy-qr">Copy</button>
+                </div>
+              </div>
+
+              <div class="meta-grid">
+                <div><span class="meta-k">UDP Port</span><strong id="matter-port">5540</strong></div>
+                <div><span class="meta-k">Discriminator</span><strong id="matter-discriminator">—</strong></div>
+                <div><span class="meta-k">Passcode</span><strong id="matter-passcode">—</strong></div>
+                <div><span class="meta-k">Serial</span><strong id="matter-serial">—</strong></div>
+              </div>
+
+              <div class="pairing-actions">
+                <button class="btn btn-primary" id="btn-open-window">
+                  Open Multi-Admin Pairing Window (5 min)
+                </button>
+                <button class="btn btn-secondary" id="btn-reannounce-mdns" title="Re-broadcast operational _matter._tcp mDNS records (RFC 6762 TTL=255)">
+                  Re-announce mDNS
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="tips-box">
+            <h4>Quick Pairing Guide</h4>
+            <ul>
+              <li><strong>Apple Home:</strong> Home App → <em>+ Add Accessory</em> → Scan QR (or <em>More options → Enter code</em>). When Apple shows <em>"Uncertified Accessory"</em>, tap <strong>Add Anyway</strong>.</li>
+              <li><strong>Home Assistant (Multi-Admin):</strong> Click <strong>Open Multi-Admin Pairing Window</strong> above, then in HA go to <em>Matter Server → Open Web UI → + Commission node → Commission existing device</em> and paste the 11-digit code.</li>
+            </ul>
+          </div>
+        </section>
+
+        <div class="stack">
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>Connected Matter Fabrics &amp; Live Hubs</h2>
+                <p class="muted">Live controller CASE sessions, subscriptions, and mDNS watchdog status.</p>
+              </div>
+              <span class="chip chip-online" id="fabrics-count-chip">0 Fabrics</span>
+            </div>
+            <div id="fabrics-list" class="fabrics-list"></div>
+            <div class="divider"></div>
+            <div class="telemetry-grid">
+              <div><span class="meta-k">Active Subscriptions</span><strong id="tel-matter-subs">0</strong></div>
+              <div><span class="meta-k">Last Hub Activity</span><strong id="tel-matter-last-seen">—</strong></div>
+              <div><span class="meta-k">Last mDNS Announce</span><strong id="tel-matter-mdns">—</strong></div>
+              <div><span class="meta-k">mDNS RFC 6762 TTL</span><strong id="tel-matter-ttl">—</strong></div>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>Bridge Identity &amp; Network</h2>
+                <p class="muted">Changing identity restarts the Matter server.</p>
+              </div>
+            </div>
+            <form id="form-matter-config" class="form-grid">
+              <label>
+                <span>Bridge Name</span>
+                <input type="text" id="input-matter-name" maxlength="32" required />
+              </label>
+              <label>
+                <span>Matter UDP Port</span>
+                <input type="number" id="input-matter-port" min="1024" max="65535" required />
+              </label>
+              <div class="form-full">
+                <span class="meta-k">Host Network Interfaces (IPv4 / IPv6)</span>
+                <div id="network-ips" class="ip-chips"></div>
+              </div>
+              <div class="form-actions form-full">
+                <button type="submit" class="btn btn-primary">Save &amp; Restart Matter</button>
+                <button type="button" class="btn btn-danger-outline" id="btn-factory-reset">Factory Reset Fabrics</button>
+              </div>
+            </form>
+          </section>
+        </div>
+      </div>
+    </main>
+
+    <!-- TAB 3: SYSAP CONNECTION -->
+    <main class="tab-panel" id="panel-sysap">
+      <div class="two-col">
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>free@home System Access Point 2.0</h2>
+              <p class="muted">Connect via the official ABB local REST &amp; WebSocket API (100% local, zero cloud).</p>
+            </div>
+          </div>
+
+          <form id="form-sysap" class="form-grid">
+            <label class="form-full">
+              <span>SysAP Host / IP Address</span>
+              <input type="text" id="input-sysap-host" placeholder="e.g. 192.168.50.10" required />
+            </label>
+
+            <label>
+              <span>Protocol</span>
+              <select id="input-sysap-protocol">
+                <option value="http">HTTP (port 80)</option>
+                <option value="https">HTTPS (port 443)</option>
+              </select>
+            </label>
+
+            <label>
+              <span>Port</span>
+              <input type="number" id="input-sysap-port" min="1" max="65535" value="80" required />
+            </label>
+
+            <label class="form-full">
+              <span>Local API Username (UUID)</span>
+              <input type="text" id="input-sysap-username" placeholder="e.g. 680b1f84-xxxx-xxxx-xxxx-xxxxxxxxxxxx" autocomplete="username" required />
+            </label>
+
+            <label class="form-full">
+              <span>Local API Password</span>
+              <input type="password" id="input-sysap-password" placeholder="Enter password (leave blank to keep existing)" autocomplete="current-password" />
+            </label>
+
+            <label>
+              <span>Fallback Sync Interval (seconds)</span>
+              <input type="number" id="input-sysap-poll" min="15" max="86400" value="300" />
+            </label>
+
+            <label class="checkbox-field">
+              <input type="checkbox" id="input-sysap-tls" />
+              <span>Verify HTTPS TLS certificate (off for SysAP self-signed cert)</span>
+            </label>
+
+            <div class="form-actions form-full">
+              <button type="button" class="btn btn-secondary" id="btn-test-sysap">Test Connection</button>
+              <button type="submit" class="btn btn-primary">Save &amp; Discover Devices</button>
+            </div>
+          </form>
+
+          <div id="sysap-test-result" class="test-result hidden"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Where to find Local API credentials</h2>
+              <p class="muted">ABB free@home SysAP 2.0 (Firmware ≥ 2.6.0)</p>
+            </div>
+          </div>
+          <ol class="guide-steps">
+            <li>Open your <strong>free@home SysAP web interface</strong> or the <strong>free@home NEXT app</strong>.</li>
+            <li>Go to <strong>Settings → free@home Settings → Local API</strong>.</li>
+            <li>Enable the <strong>Local API</strong> toggle.</li>
+            <li>Copy the generated <strong>Local API Username</strong> (a UUID string like <code>680b1f84-...</code> — not your display name).</li>
+            <li>Use the password of the associated SysAP installer/user account.</li>
+          </ol>
+
+          <div class="divider"></div>
+          <h3>Live Connection Telemetry</h3>
+          <div class="telemetry-grid">
+            <div><span class="meta-k">SysAP Name</span><strong id="tel-sysap-name">—</strong></div>
+            <div><span class="meta-k">SysAP UUID</span><code id="tel-sysap-uuid">—</code></div>
+            <div><span class="meta-k">WebSocket</span><strong id="tel-ws">—</strong></div>
+            <div><span class="meta-k">Last Discovery</span><strong id="tel-last-disc">—</strong></div>
+            <div><span class="meta-k">Last WS Event</span><strong id="tel-last-ws">—</strong></div>
+            <div><span class="meta-k">Last Error</span><strong id="tel-last-err">None</strong></div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- TAB 3B: MCP SERVER & ACCESS TOKENS -->
+    <main class="tab-panel" id="panel-mcp">
+      <div class="two-col">
+        <div class="stack">
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>free@home MCP Server (Streamable HTTP)</h2>
+                <p class="muted">Connect Antigravity, Claude, Cursor, or any MCP client to inspect, control, and organize your free@home system.</p>
+              </div>
+              <span class="chip chip-online" id="mcp-status-chip">Active</span>
+            </div>
+
+            <div class="mcp-toggles">
+              <label class="checkbox-pill">
+                <input type="checkbox" id="mcp-toggle-enabled" checked />
+                <span>Enable MCP Server</span>
+              </label>
+              <label class="checkbox-pill">
+                <input type="checkbox" id="mcp-toggle-auth" checked />
+                <span>Require Access Token</span>
+              </label>
+              <label class="checkbox-pill">
+                <input type="checkbox" id="mcp-toggle-reveal" />
+                <span>Reveal secret tokens</span>
+              </label>
+            </div>
+
+            <div class="code-box">
+              <span class="code-label">Standard MCP Endpoint URL (use with Authorization: Bearer header)</span>
+              <div class="code-value-row">
+                <code class="small-code" id="mcp-standard-url">—</code>
+                <button class="btn btn-sm btn-secondary" id="btn-copy-mcp-url">Copy URL</button>
+              </div>
+            </div>
+
+            <div class="mcp-active-selector hidden" id="mcp-active-selector-wrap">
+              <label class="inline-select" style="width:100%;justify-content:space-between">
+                <span>Selected Token for Quick Copy &amp; Snippets:</span>
+                <select id="mcp-selected-token"></select>
+              </label>
+            </div>
+
+            <div class="code-box">
+              <span class="code-label">Private Direct URL (Token embedded — no custom header needed)</span>
+              <div class="code-value-row">
+                <code class="small-code" id="mcp-private-url">—</code>
+                <button class="btn btn-sm btn-primary" id="btn-copy-mcp-private-url">Copy Private URL</button>
+              </div>
+            </div>
+
+            <div class="code-box">
+              <span class="code-label">Bearer Access Token</span>
+              <div class="code-value-row">
+                <code class="small-code" id="mcp-active-token">—</code>
+                <button class="btn btn-sm btn-secondary" id="btn-copy-mcp-token">Copy Token</button>
+              </div>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>Client Configuration Snippets</h2>
+                <p class="muted">Paste straight into Antigravity, Claude Desktop, Cursor, or terminal.</p>
+              </div>
+              <button class="btn btn-sm btn-primary" id="btn-copy-mcp-snippet">Copy Snippet</button>
+            </div>
+
+            <div class="fp-seg-group" id="mcp-snippet-tabs" role="group" aria-label="Snippet format">
+              <button class="fp-seg-btn active" data-mcp-snippet="header">mcp_config.json (Header)</button>
+              <button class="fp-seg-btn" data-mcp-snippet="private">mcp_config.json (Private URL)</button>
+              <button class="fp-seg-btn" data-mcp-snippet="cli">Antigravity CLI</button>
+              <button class="fp-seg-btn" data-mcp-snippet="curl">curl Test</button>
+            </div>
+
+            <pre class="mcp-snippet-pre"><code id="mcp-snippet-code">—</code></pre>
+          </section>
+        </div>
+
+        <div class="stack">
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>Access Tokens</h2>
+                <p class="muted">Create separate tokens per AI client and revoke any key instantly.</p>
+              </div>
+              <span class="chip" id="mcp-tokens-count-chip">0 Active</span>
+            </div>
+
+            <form id="form-mcp-create-token" class="mcp-create-row">
+              <input type="text" id="input-mcp-token-name" maxlength="64" placeholder="Client name (e.g. Antigravity Mac, Claude)..." required />
+              <button type="submit" class="btn btn-primary">+ Create Token</button>
+            </form>
+
+            <div id="mcp-tokens-list" class="mcp-tokens-list"></div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>Exposed MCP Tools &amp; Resources</h2>
+                <p class="muted">Protocol <code id="mcp-protocol-ver">2025-03-26</code> · Official ABB SysAP Local API v1 + Bridge + Floorplan.</p>
+              </div>
+              <span class="chip" id="mcp-tools-count-chip">15 Tools</span>
+            </div>
+            <div id="mcp-tools-list" class="mcp-tools-list"></div>
+          </section>
+        </div>
+      </div>
+    </main>
+
+    <!-- TAB 4: LIVE LOGS -->
+    <main class="tab-panel" id="panel-logs">
+      <section class="card logs-card">
+        <div class="logs-toolbar">
+          <div class="logs-toolbar-left">
+            <label class="inline-select">
+              <span>Server Level:</span>
+              <select id="log-server-level">
+                <option value="debug">DEBUG</option>
+                <option value="info" selected>INFO</option>
+                <option value="warn">WARN</option>
+                <option value="error">ERROR</option>
+              </select>
+            </label>
+            <select id="log-filter-component" aria-label="Filter component">
+              <option value="">All Components</option>
+              <option value="freeathome.ws">freeathome.ws</option>
+              <option value="freeathome.rest">freeathome.rest</option>
+              <option value="freeathome.discovery">freeathome.discovery</option>
+              <option value="matter.cmd">matter.cmd</option>
+              <option value="matter.bridge">matter.bridge</option>
+              <option value="matter.node">matter.node</option>
+              <option value="matter.">matter.* (all)</option>
+              <option value="config">config</option>
+              <option value="mcp.server">mcp.server</option>
+              <option value="floorplan.cad">floorplan.cad</option>
+              <option value="web.http">web.http</option>
+              <option value="boot">boot</option>
+            </select>
+            <input type="search" id="log-filter-search" placeholder="Filter log text or JSON metadata..." />
+          </div>
+          <div class="logs-toolbar-right">
+            <label class="checkbox-pill">
+              <input type="checkbox" id="log-autoscroll" checked />
+              <span>Auto-scroll</span>
+            </label>
+            <a class="btn btn-sm btn-secondary" href="/api/logs?format=jsonl&limit=2000" download>Export .jsonl</a>
+            <button class="btn btn-sm btn-danger-outline" id="btn-clear-logs">Clear</button>
+          </div>
+        </div>
+
+        <div id="logs-viewport" class="logs-viewport" role="log" aria-live="polite"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Device Details / Reassignment Modal -->
+  <div class="modal-backdrop hidden" id="device-modal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="modal-title">Edit Device</h2>
+          <p class="muted" id="modal-subtitle">—</p>
+        </div>
+        <button class="btn btn-icon" id="btn-modal-close" aria-label="Close">✕</button>
+      </div>
+
+      <form id="form-device-edit" class="form-grid">
+        <input type="hidden" id="edit-channel-key" />
+        <label>
+          <span>Matter Device Type (Reassign)</span>
+          <select id="edit-matter-type"></select>
+        </label>
+        <label>
+          <span>Custom Display Name (optional)</span>
+          <input type="text" id="edit-custom-name" maxlength="64" placeholder="Uses SysAP name if blank" />
+        </label>
+        <label>
+          <span>Custom Room (optional)</span>
+          <input type="text" id="edit-custom-room" list="rooms-datalist" maxlength="48" placeholder="Uses SysAP floorplan room" />
+        </label>
+        <label>
+          <span>Device Cluster / Group (optional)</span>
+          <input type="text" id="edit-custom-group" maxlength="64" placeholder="e.g. Living Room Spots (clusters into 1 card)" />
+        </label>
+        <label class="form-full">
+          <span>Notes (optional)</span>
+          <input type="text" id="edit-notes" maxlength="200" placeholder="e.g. Circulation pump, garden plug" />
+        </label>
+        <label class="checkbox-field form-full">
+          <input type="checkbox" id="edit-sync-name-sysap" checked />
+          <span>Sync custom name back to free@home SysAP (two-way name sync)</span>
+        </label>
+        <label class="checkbox-field form-full">
+          <input type="checkbox" id="edit-ungrouped" />
+          <span>Keep standalone (do not auto-cluster with sibling devices)</span>
+        </label>
+        <label class="checkbox-field" id="wrap-invert-pos">
+          <input type="checkbox" id="edit-invert-position" />
+          <span>Invert blind/shutter open/closed percentage</span>
+        </label>
+        <label class="checkbox-field" id="wrap-invert-contact">
+          <input type="checkbox" id="edit-invert-contact" />
+          <span>Invert contact sensor open/closed logic</span>
+        </label>
+
+        <div class="form-actions form-full">
+          <button type="button" class="btn btn-secondary" id="btn-reset-override">Reset to Auto-Detected</button>
+          <button type="submit" class="btn btn-primary">Save &amp; Sync to Matter</button>
+        </div>
+      </form>
+
+      <div class="divider"></div>
+      <div class="dp-section">
+        <h3>Raw free@home Datapoints &amp; Bindings</h3>
+        <div class="table-scroll">
+          <table class="dp-table">
+            <thead>
+              <tr>
+                <th>Datapoint</th>
+                <th>Direction</th>
+                <th>Pairing ID</th>
+                <th>Name</th>
+                <th>Live Value</th>
+              </tr>
+            </thead>
+            <tbody id="modal-dp-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Multipage 2D CAD Upload Modal -->
+  <div class="modal-backdrop hidden" id="cad-upload-modal">
+    <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="cad-modal-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="cad-modal-title">Upload Multipage 2D CAD Floorplan</h2>
+          <p class="muted">Import ASCII DXF (<code>.dxf</code>), Multi-Floor SVG (<code>.svg</code>), or Floorplan JSON (<code>.json</code>) to replace the 2D &amp; 3D layout.</p>
+        </div>
+        <button class="btn btn-icon" id="btn-cad-modal-close" aria-label="Close">✕</button>
+      </div>
+
+      <div class="cad-quick-actions">
+        <a class="btn btn-sm btn-secondary" href="/api/floorplan/export?format=dxf" download>Download .DXF Template</a>
+        <a class="btn btn-sm btn-secondary" href="/api/floorplan/export?format=json" download>Export .JSON</a>
+        <button type="button" class="btn btn-sm btn-secondary" id="btn-cad-sync-sysap" title="Generate a schematic multi-floor layout from SysAP Local REST API floor/room names">
+          Sync Floors from SysAP REST
+        </button>
+        <button type="button" class="btn btn-sm btn-danger-outline hidden" id="btn-cad-reset-default">
+          Reset to Built-in Blueprint
+        </button>
+      </div>
+
+      <label class="cad-dropzone" id="cad-dropzone" for="cad-file-input">
+        <input type="file" id="cad-file-input" accept=".dxf,.svg,.json" multiple class="hidden" />
+        <div class="cad-dropzone-icon" aria-hidden="true">📐</div>
+        <strong>Click to choose 2D CAD file(s) or drag &amp; drop here</strong>
+        <span class="muted" id="cad-selected-files">Drop a multipage .dxf, multiple .dxf/.svg files (one per floor), or a .json floorplan here</span>
+      </label>
+
+      <div class="cad-options-row">
+        <label>
+          <span>Multipage Split Strategy</span>
+          <select id="cad-split-mode">
+            <option value="auto" selected>Auto-detect (Layers → Layouts → Side-by-Side Sheets)</option>
+            <option value="layers">Single DXF — Split by Floor Layers</option>
+            <option value="sheets">Single DXF — Split by Spatial Sheets</option>
+            <option value="files">Multi-File — One File per Floor</option>
+            <option value="single">Force Single Floor</option>
+          </select>
+        </label>
+        <label>
+          <span>CAD Drawing Units</span>
+          <select id="cad-unit-scale">
+            <option value="auto" selected>Auto ($INSUNITS / coordinate scale)</option>
+            <option value="mm">Millimeters (mm)</option>
+            <option value="cm">Centimeters (cm)</option>
+            <option value="m">Meters (m)</option>
+          </select>
+        </label>
+      </div>
+
+      <details class="cad-spec-box">
+        <summary>Specified 2D Multipage CAD Format Guide (AutoCAD / LibreCAD / QCAD / ArchiCAD / FreeCAD)</summary>
+        <ul>
+          <li><strong>Format:</strong> ASCII DXF (<code>.dxf</code>, R12/R2000+), Multi-Floor SVG (<code>.svg</code>), or Floorplan JSON (<code>.json</code>). Easiest starting point: click <strong>Download .DXF Template</strong> above, edit in CAD, and re-upload!</li>
+          <li><strong>Multipage / Multi-Floor DXF:</strong>
+            Use layer prefixes <code>FLOOR_01_Erdgeschoss_6.0m__ROOMS</code>, <code>FLOOR_01_Erdgeschoss_6.0m__WALLS</code>, <code>FLOOR_01_Erdgeschoss_6.0m__LABELS</code> (or short prefixes like <code>EG_ROOMS</code>, <code>OG_WALLS</code>, <code>GAL_ROOMS</code>), <em>OR</em> place floors on separate Paper-Space layouts, <em>OR</em> place pages side-by-side in Model Space, <em>OR</em> select multiple <code>.dxf</code> files together (one per floor).</li>
+          <li><strong>Rooms &amp; Auto-Labeling:</strong> Draw each room as a closed <code>LWPOLYLINE</code> (or closed <code>LINE</code> loop) on a <code>*ROOMS</code> layer and place a <code>TEXT</code> / <code>MTEXT</code> label inside it — rooms are automatically named, measured (m²), and linked to your free@home SysAP rooms.</li>
+        </ul>
+      </details>
+
+      <div id="cad-parse-status" class="test-result hidden"></div>
+      <div id="cad-preview-wrap" class="cad-preview-wrap hidden"></div>
+
+      <div class="form-actions">
+        <button type="button" class="btn btn-secondary" id="btn-cad-cancel">Cancel</button>
+        <button type="button" class="btn btn-primary" id="btn-cad-apply" disabled>Save &amp; Apply Floorplan</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/app.js" type="module"></script>
+</body>
+</html>
