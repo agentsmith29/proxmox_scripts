@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Smart Meter Portal — Energy Archive &amp; Exporters</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">⚡</div>
+        <div>
+          <h1 id="app-title">Smart Meter Portal</h1>
+          <div class="brand-sub" id="app-subtitle">Austrian WPO Energy Archive &amp; Exporters</div>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <select id="mp-select" class="select-compact" title="Select Metering Point (Zählpunkt)"></select>
+        <select id="channel-select" class="select-compact" title="Select OBIS Channel"></select>
+        <div id="sync-badge" class="status-pill pill-idle">
+          <span class="dot"></span>
+          <span id="sync-badge-text">Idle</span>
+        </div>
+        <button id="btn-sync-now" class="btn btn-primary" type="button">Sync Now</button>
+        <button id="btn-theme" class="btn btn-ghost" type="button" title="Toggle Dark/Light Theme">☀ / ☾</button>
+      </div>
+    </header>
+
+    <div id="progress-banner" class="progress-banner hidden">
+      <div class="progress-text">
+        <span id="progress-label">Syncing...</span>
+        <span id="progress-count"></span>
+      </div>
+      <div class="progress-track">
+        <div id="progress-fill" class="progress-fill" style="width: 0%"></div>
+      </div>
+    </div>
+
+    <div id="setup-banner" class="alert-banner hidden">
+      <div>
+        <strong>Portal credentials not configured yet.</strong>
+        Enter your <code>mein-portal.at</code> email and password in <strong>Integrations &amp; Settings</strong> (encrypted at rest) to start archiving 15-minute values and contract metadata.
+      </div>
+      <button id="btn-goto-settings" class="btn btn-primary" type="button">Configure Portal</button>
+    </div>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="overview" role="tab">Overview</button>
+      <button class="tab" data-tab="analytics" role="tab">Analytics &amp; Costs</button>
+      <button class="tab" data-tab="asset" role="tab">Anlage &amp; Verträge</button>
+      <button class="tab" data-tab="account" role="tab">Konto &amp; Dokumente</button>
+      <button class="tab" data-tab="settings" role="tab">Integrations &amp; Settings</button>
+      <button class="tab" data-tab="logs" role="tab">Live Logs</button>
+    </nav>
+
+    <main class="content">
+      <!-- ==================== OVERVIEW ==================== -->
+      <section id="tab-overview" class="tab-panel active">
+        <div class="kpi-grid" id="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">Latest Complete Day</div>
+            <div class="kpi-value" id="kpi-latest-day">—</div>
+            <div class="kpi-sub" id="kpi-latest-day-sub">No data yet</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Current Month</div>
+            <div class="kpi-value" id="kpi-month">—</div>
+            <div class="kpi-sub" id="kpi-month-sub">Year-to-date: —</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Last 30 Days</div>
+            <div class="kpi-value" id="kpi-30d">—</div>
+            <div class="kpi-sub" id="kpi-30d-sub">Avg/day: —</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Peak 15m Power (30d)</div>
+            <div class="kpi-value" id="kpi-peak">—</div>
+            <div class="kpi-sub" id="kpi-peak-sub">Baseload: —</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Teilzahlung (Monthly)</div>
+            <div class="kpi-value" id="kpi-partpay">—</div>
+            <div class="kpi-sub" id="kpi-balance-sub">Account balance: —</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Archived Intervals</div>
+            <div class="kpi-value" id="kpi-archived">—</div>
+            <div class="kpi-sub" id="kpi-archived-sub">Range: —</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header wrap">
+            <div>
+              <h2>Energy Consumption &amp; Load History</h2>
+              <p class="muted" id="chart-meta">Select resolution and date window to inspect 15-minute, daily, or monthly values.</p>
+            </div>
+            <div class="toolbar">
+              <div class="segmented" id="res-toggle">
+                <button data-res="15m" class="active" type="button">15 min</button>
+                <button data-res="daily" type="button">Daily</button>
+                <button data-res="monthly" type="button">Monthly</button>
+              </div>
+              <div class="segmented" id="range-presets">
+                <button data-days="2" type="button">48h</button>
+                <button data-days="7" class="active" type="button">7d</button>
+                <button data-days="30" type="button">30d</button>
+                <button data-days="90" type="button">90d</button>
+                <button data-days="365" type="button">1y</button>
+                <button data-days="0" type="button">All</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="date-filter-bar">
+            <label>From <input type="date" id="filter-from"></label>
+            <label>To <input type="date" id="filter-to"></label>
+            <button id="btn-apply-range" class="btn btn-secondary" type="button">Apply</button>
+            <span class="spacer"></span>
+            <a id="link-csv-15m" class="btn btn-ghost" href="/api/export/consumption.csv">Export 15m CSV</a>
+            <a id="link-csv-daily" class="btn btn-ghost" href="/api/export/daily.csv">Export Daily CSV</a>
+          </div>
+
+          <div class="chart-wrap" id="main-chart-wrap">
+            <svg id="main-chart" class="chart-svg" viewBox="0 0 960 320" preserveAspectRatio="none"></svg>
+            <div id="chart-tooltip" class="chart-tooltip hidden"></div>
+          </div>
+          <div class="chart-legend">
+            <span><i class="swatch swatch-valid"></i> Measured (L1/L2)</span>
+            <span><i class="swatch swatch-est"></i> Estimated / Substitute (L3)</span>
+            <span><i class="swatch swatch-prov"></i> Provisional (settles next day 12:00 Vienna)</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== ANALYTICS ==================== -->
+      <section id="tab-analytics" class="tab-panel">
+        <div class="two-col">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>24h Hourly Load Profile</h2>
+                <p class="muted">Average power (kW) by hour of day — Weekday vs Weekend</p>
+              </div>
+              <select id="analytics-days" class="select-compact">
+                <option value="14">Last 14 days</option>
+                <option value="30" selected>Last 30 days</option>
+                <option value="90">Last 90 days</option>
+                <option value="365">Last 365 days</option>
+              </select>
+            </div>
+            <div class="chart-wrap">
+              <svg id="profile-chart" class="chart-svg" viewBox="0 0 640 280" preserveAspectRatio="none"></svg>
+              <div id="profile-tooltip" class="chart-tooltip hidden"></div>
+            </div>
+            <div class="chart-legend">
+              <span><i class="swatch swatch-valid"></i> Weekday Avg (kW)</span>
+              <span><i class="swatch swatch-weekend"></i> Weekend Avg (kW)</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Tariff &amp; Cost Estimator</h2>
+                <p class="muted">Compare projected monthly costs against your current Teilzahlung</p>
+              </div>
+            </div>
+            <div class="stat-list" id="analytics-stats"></div>
+            <hr class="divider">
+            <form id="tariff-form" class="form-grid">
+              <label>Energy (€/kWh net)<input type="number" step="0.001" id="t-energy"></label>
+              <label>Grid / Netz (€/kWh net)<input type="number" step="0.001" id="t-grid"></label>
+              <label>Fixed Monthly (€ net)<input type="number" step="0.1" id="t-fixed"></label>
+              <label>VAT / USt (%)<input type="number" step="0.5" id="t-vat"></label>
+              <div class="form-actions full">
+                <button class="btn btn-primary" type="submit">Save Tariff &amp; Recalculate</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== ANLAGE & VERTRÄGE ==================== -->
+      <section id="tab-asset" class="tab-panel">
+        <div id="assets-container" class="stack"></div>
+      </section>
+
+      <!-- ==================== KONTO & DOKUMENTE ==================== -->
+      <section id="tab-account" class="tab-panel">
+        <div class="card">
+          <div class="card-header wrap">
+            <div>
+              <h2>Konto / Saldobuchungen</h2>
+              <p class="muted">Partial payments (Vorschreibung VS), payments received (Zahlung ZA), and account postings</p>
+            </div>
+            <div class="toolbar">
+              <select id="ledger-year" class="select-compact"><option value="">All Years</option></select>
+              <a id="link-csv-ledger" class="btn btn-ghost" href="/api/export/ledger.csv">Export Ledger CSV</a>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Buchungsdatum</th>
+                  <th>Belegnr.</th>
+                  <th>Art</th>
+                  <th>Buchungstext</th>
+                  <th class="num">Soll (€)</th>
+                  <th class="num">Haben (€)</th>
+                  <th>Fällig am</th>
+                </tr>
+              </thead>
+              <tbody id="ledger-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="three-col">
+          <div class="card">
+            <h3>Rechnungen (Invoices)</h3>
+            <div id="invoices-list" class="muted">No invoices synced yet.</div>
+          </div>
+          <div class="card">
+            <h3>Datenfreigabe (EEG / EDL)</h3>
+            <div id="requests-list" class="muted">No data-sharing requests found.</div>
+          </div>
+          <div class="card">
+            <h3>Nachrichten (Messages)</h3>
+            <div id="messages-list" class="muted">No message threads found.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== INTEGRATIONS & SETTINGS ==================== -->
+      <section id="tab-settings" class="tab-panel">
+        <div class="two-col">
+          <!-- Portal Auth & Schedule -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Portal Connection (Read-Only)</h2>
+                <p class="muted">Credentials are encrypted at rest (<span id="cipher-badge">—</span>). Strictly read-only RSC queries.</p>
+              </div>
+            </div>
+            <form id="portal-form" class="form-grid">
+              <label class="full">Portal Host URL
+                <input type="url" id="s-portal-host" placeholder="https://provider-bkp.mein-portal.at" required>
+              </label>
+              <label>Base Path
+                <input type="text" id="s-portal-base" placeholder="/bkp">
+              </label>
+              <label>Provider Name
+                <input type="text" id="s-portal-provider" placeholder="Grid Operator Name">
+              </label>
+              <label class="full">Portal Email
+                <input type="email" id="s-portal-email" autocomplete="username" placeholder="you@example.com">
+              </label>
+              <label class="full">Portal Password <span class="badge" id="pw-status">Not set</span>
+                <input type="password" id="s-portal-password" autocomplete="current-password" placeholder="Leave blank to keep stored password">
+              </label>
+              <label>Sync Interval (min)
+                <input type="number" id="s-sync-interval" min="15" max="1440">
+              </label>
+              <label>Lookback Days
+                <input type="number" id="s-lookback-days" min="2" max="30">
+              </label>
+              <label>Settling Hour (Vienna)
+                <input type="number" id="s-settling-hour" min="0" max="23">
+              </label>
+              <label class="checkbox-label">
+                <input type="checkbox" id="s-auto-backfill"> Auto backfill on first sync
+              </label>
+              <div class="form-actions full">
+                <button class="btn btn-primary" type="submit">Save Portal Settings</button>
+                <button class="btn btn-secondary" id="btn-test-portal" type="button">Test Login</button>
+              </div>
+            </form>
+
+            <hr class="divider">
+            <h3>Historic Backfill (30-Day Chunked 15m Import)</h3>
+            <div class="inline-row">
+              <label>Optional Start Date <input type="date" id="backfill-start"></label>
+              <button class="btn btn-secondary" id="btn-run-backfill" type="button">Run Full Historic Backfill</button>
+            </div>
+            <div id="portal-feedback" class="feedback hidden"></div>
+          </div>
+
+          <!-- Home Assistant & MQTT Discovery -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Home Assistant (MQTT Discovery &amp; REST)</h2>
+                <p class="muted">Zero-dependency MQTT 3.1.1 auto-discovery + native REST/statistics endpoints.</p>
+              </div>
+            </div>
+            <form id="mqtt-form" class="form-grid">
+              <label class="checkbox-label full">
+                <input type="checkbox" id="s-mqtt-enabled"> Enable MQTT Discovery Publisher
+              </label>
+              <label>Broker Host
+                <input type="text" id="s-mqtt-host" placeholder="192.168.50.50">
+              </label>
+              <label>Port
+                <input type="number" id="s-mqtt-port" value="1883">
+              </label>
+              <label>Username
+                <input type="text" id="s-mqtt-user" placeholder="mqtt-user">
+              </label>
+              <label>Password <span class="badge" id="mqtt-pw-status">Not set</span>
+                <input type="password" id="s-mqtt-pass" placeholder="Leave blank to keep">
+              </label>
+              <label>Discovery Prefix
+                <input type="text" id="s-mqtt-disc" placeholder="homeassistant">
+              </label>
+              <label>Topic Prefix
+                <input type="text" id="s-mqtt-topic" placeholder="smartmeter_portal">
+              </label>
+              <label class="checkbox-label">
+                <input type="checkbox" id="s-mqtt-tls"> Use TLS (8883)
+              </label>
+              <label class="checkbox-label">
+                <input type="checkbox" id="s-mqtt-retain"> Retain Messages
+              </label>
+              <div class="form-actions full">
+                <button class="btn btn-primary" type="submit">Save MQTT</button>
+                <button class="btn btn-secondary" id="btn-test-mqtt" type="button">Test &amp; Publish Now</button>
+              </div>
+            </form>
+            <div id="mqtt-feedback" class="feedback hidden"></div>
+
+            <details class="snippet-box">
+              <summary>Home Assistant REST Sensor YAML Snippet</summary>
+              <pre id="ha-snippet"></pre>
+            </details>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <!-- InfluxDB -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>InfluxDB Push (v2 &amp; v1)</h2>
+                <p class="muted">Writes exact 15-minute UTC timestamps in Influx Line Protocol.</p>
+              </div>
+            </div>
+            <form id="influx-form" class="form-grid">
+              <label class="checkbox-label full">
+                <input type="checkbox" id="s-influx-enabled"> Enable InfluxDB Push After Sync
+              </label>
+              <label>Version
+                <select id="s-influx-version">
+                  <option value="v2">InfluxDB v2 (/api/v2/write)</option>
+                  <option value="v1">InfluxDB v1 (/write)</option>
+                </select>
+              </label>
+              <label>Measurement
+                <input type="text" id="s-influx-meas" placeholder="smartmeter_energy">
+              </label>
+              <label class="full">InfluxDB Base URL
+                <input type="url" id="s-influx-url" placeholder="http://192.168.50.60:8086">
+              </label>
+              <label>Org (v2)
+                <input type="text" id="s-influx-org" placeholder="homelab">
+              </label>
+              <label>Bucket (v2) / DB (v1)
+                <input type="text" id="s-influx-bucket" placeholder="smartmeter">
+              </label>
+              <label class="full">API Token (v2) <span class="badge" id="influx-tok-status">Not set</span>
+                <input type="password" id="s-influx-token" placeholder="Leave blank to keep stored token">
+              </label>
+              <label>Username (v1)
+                <input type="text" id="s-influx-user">
+              </label>
+              <label>Password (v1)
+                <input type="password" id="s-influx-pass" placeholder="Leave blank to keep">
+              </label>
+              <div class="form-actions full">
+                <button class="btn btn-primary" type="submit">Save InfluxDB</button>
+                <button class="btn btn-secondary" id="btn-test-influx" type="button">Push Recent</button>
+                <button class="btn btn-ghost" id="btn-push-influx-all" type="button">Push Full History</button>
+              </div>
+            </form>
+            <div id="influx-feedback" class="feedback hidden"></div>
+          </div>
+
+          <!-- Prometheus & REST API -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Prometheus &amp; Local REST API</h2>
+                <p class="muted">Zero-auth LAN endpoints ready for Grafana, Prometheus, Node-RED, or scripts.</p>
+              </div>
+            </div>
+            <div class="endpoint-list" id="endpoint-list"></div>
+            <details class="snippet-box" open>
+              <summary>Prometheus Scrape Config (prometheus.yml)</summary>
+              <pre id="prom-snippet"></pre>
+            </details>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== LIVE LOGS ==================== -->
+      <section id="tab-logs" class="tab-panel">
+        <div class="card">
+          <div class="card-header wrap">
+            <div>
+              <h2>Live Structured Logs (SSE)</h2>
+              <p class="muted">Real-time service logs with automatic credential &amp; token redaction</p>
+            </div>
+            <div class="toolbar">
+              <select id="log-level-filter" class="select-compact">
+                <option value="">All Levels</option>
+                <option value="INFO">INFO</option>
+                <option value="WARNING">WARNING</option>
+                <option value="ERROR">ERROR</option>
+              </select>
+              <button id="btn-clear-logs" class="btn btn-ghost" type="button">Clear View</button>
+            </div>
+          </div>
+          <div id="log-console" class="log-console"></div>
+        </div>
+
+        <div class="card">
+          <h3>Recent Sync Runs</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Started</th>
+                  <th>Trigger</th>
+                  <th>Status</th>
+                  <th class="num">Intervals</th>
+                  <th class="num">Days</th>
+                  <th>Summary</th>
+                </tr>
+              </thead>
+              <tbody id="runs-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
