@@ -10,9 +10,8 @@ REPO_NAME="${REPO_NAME:-proxmox_scripts}"
 SUBDIR="sonnenfolger"
 CT_REL="ct/sonnenfolger.sh"
 INSTALL_REL="install/sonnenfolger-install.sh"
-# Pin to the immutable 40-character Git commit SHA once sonnenfolger is committed.
 # Override for testing via: --ref <branch-or-sha>
-PINNED_SHA="${PINNED_SHA:-}"
+PINNED_SHA="${PINNED_SHA:-3c380fc38cbe956ddae63adb1f917228a2380d46}"
 RAW_BASE_URL="${RAW_BASE_URL:-https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}}"
 REF_OVERRIDE="${REF_OVERRIDE:-}"
 
