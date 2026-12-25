@@ -10,9 +10,8 @@ REPO_NAME="${REPO_NAME:-proxmox_scripts}"
 SUBDIR="landing_page"
 CT_REL="ct/landing-page.sh"
 INSTALL_REL="install/landing-page-install.sh"
-# Pin to the immutable 40-character Git commit SHA once landing_page is committed.
 # Override for testing via: --ref <branch-or-sha>
-PINNED_SHA="${PINNED_SHA:-}"
+PINNED_SHA="${PINNED_SHA:-d54ce0fbd4d0e13ec61efcddd8b984d5c720376b}"
 RAW_BASE_URL="${RAW_BASE_URL:-https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}}"
 REF_OVERRIDE="${REF_OVERRIDE:-}"
 
