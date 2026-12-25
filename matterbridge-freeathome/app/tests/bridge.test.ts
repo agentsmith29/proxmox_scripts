@@ -861,7 +861,7 @@ describe('Full End-to-End Integration (Mock SysAP + Real @matter/main Bridge + H
       assert.equal(syncedDimmer.defaultName, 'Living Room Dining Lamp');
       assert.equal(syncedDimmer.override, null);
 
-      // 8. Verify commissioning window endpoint & structured logs export
+      // 8. Verify commissioning window open/close endpoints & structured logs export
       const commRes = await (
         await fetch(`${baseUrl}/api/matter/commission`, {
           method: 'POST',
@@ -871,6 +871,14 @@ describe('Full End-to-End Integration (Mock SysAP + Real @matter/main Bridge + H
       ).json();
       assert.equal(commRes.ok, true);
       assert.equal(commRes.manualPairingCode.length, 11);
+
+      const closeCommRes = await (
+        await fetch(`${baseUrl}/api/matter/commission/close`, {
+          method: 'POST',
+        })
+      ).json();
+      assert.equal(closeCommRes.ok, true);
+      assert.equal(typeof closeCommRes.windowStatus, 'string');
 
       const logsRes = await (await fetch(`${baseUrl}/api/logs?limit=200`)).json();
       assert.ok(logsRes.entries.length > 5);

@@ -5958,9 +5958,10 @@ import {
   ServerNodeStore,
   StorageService,
 } from '@matter/main';
+import { AdministratorCommissioningServer } from '@matter/main/behaviors/administrator-commissioning';
 import { AdministratorCommissioning } from '@matter/main/clusters/administrator-commissioning';
 import { AggregatorEndpoint } from '@matter/main/endpoints';
-import { ChannelManager, DeviceCommissioner, MdnsService, SessionManager } from '@matter/main/protocol';
+import { ChannelManager, DeviceCommissioner, FailsafeContext, MdnsService, SessionManager } from '@matter/main/protocol';
 import type { DeviceOverride, MatterBridgeConfig, MatterDeviceType } from '../config.js';
 import type { ChannelState, DiscoveredChannel } from '../freeathome/types.js';
 import type { StructuredLogger } from '../logger.js';
@@ -6125,6 +6126,7 @@ export class FreeAtHomeMatterBridge extends EventEmitter {
   private syncLock: Promise<void> = Promise.resolve();
   private localCommissioningOpen = false;
   private localCommissioningTimer: NodeJS.Timeout | null = null;
+  private suppressEndCallbackStateReset = false;
   private watchdogTimer: NodeJS.Timeout | null = null;
   private lastControllerSeenAt: string | null = null;
   private disconnectedSinceMs: number | null = null;
@@ -6164,7 +6166,44 @@ export class FreeAtHomeMatterBridge extends EventEmitter {
     });
 
     try {
-      const serverNode = await ServerNode.create({
+      const bridgeRef = this;
+      class BridgeAdministratorCommissioningServer extends AdministratorCommissioningServer {
+        override async revokeCommissioning(): Promise<void> {
+          if (this.internal.commissioningWindowTimeout === undefined && bridgeRef.isLocalCommissioningOpen()) {
+            await bridgeRef.endLocalBasicWindowOnly('controller-revoke');
+            this.state.windowStatus = AdministratorCommissioning.CommissioningWindowStatus.WindowNotOpen;
+            this.state.adminFabricIndex = null;
+            this.state.adminVendorId = null;
+            return;
+          }
+          return super.revokeCommissioning();
+        }
+
+        override async openCommissioningWindow(request: Parameters<AdministratorCommissioningServer['openCommissioningWindow']>[0]): Promise<void> {
+          if (bridgeRef.isLocalCommissioningOpen()) {
+            await bridgeRef.endLocalBasicWindowOnly('controller-enhanced-handoff');
+            this.state.windowStatus = AdministratorCommissioning.CommissioningWindowStatus.WindowNotOpen;
+            this.state.adminFabricIndex = null;
+            this.state.adminVendorId = null;
+          }
+          return super.openCommissioningWindow(request);
+        }
+
+        override async openBasicCommissioningWindow(request: Parameters<AdministratorCommissioningServer['openBasicCommissioningWindow']>[0]): Promise<void> {
+          if (bridgeRef.isLocalCommissioningOpen()) {
+            await bridgeRef.endLocalBasicWindowOnly('controller-basic-handoff');
+            this.state.windowStatus = AdministratorCommissioning.CommissioningWindowStatus.WindowNotOpen;
+            this.state.adminFabricIndex = null;
+            this.state.adminVendorId = null;
+          }
+          return super.openBasicCommissioningWindow(request);
+        }
+      }
+
+      const AdminCommBehavior = BridgeAdministratorCommissioningServer.with(
+        AdministratorCommissioning.Feature.Basic,
+      );
+      const serverNode = await ServerNode.create(ServerNode.RootEndpoint.with(AdminCommBehavior), {
         id: 'freeathome-matter-bridge',
         network: {
           port: this.cfg.port,
@@ -6221,6 +6260,11 @@ export class FreeAtHomeMatterBridge extends EventEmitter {
         this.emitStatus();
       });
 
+      serverNode.events.administratorCommissioning.windowStatus$Changed.on((status: any) => {
+        this.logger.info('matter.node', `Matter commissioning window status changed -> ${status}`, { windowStatus: status });
+        this.emitStatus();
+      });
+
       const onSessionActivity = (eventName: string, session: any) => {
         const subCount = this.getActiveSessions().reduce((acc, s) => acc + s.activeSubscriptions, 0);
         const nowIso = new Date().toISOString();
@@ -6237,7 +6281,7 @@ export class FreeAtHomeMatterBridge extends EventEmitter {
             );
             this.disconnectedSinceMs = null;
           }
-        } else if (this.isCommissioned() && this.disconnectedSinceMs === null) {
+        } else if (eventName !== 'opened' && this.isCommissioned() && this.disconnectedSinceMs === null) {
           this.disconnectedSinceMs = Date.now();
           this.logger.warn(
             'matter.watchdog',
@@ -6442,6 +6486,89 @@ export class FreeAtHomeMatterBridge extends EventEmitter {
     await this.start({ channels, states, overrides });
   }
 
+  public isLocalCommissioningOpen(): boolean {
+    return this.localCommissioningOpen;
+  }
+
+  private async endLocalBasicWindowOnly(reason: string): Promise<void> {
+    if (this.localCommissioningTimer) {
+      clearTimeout(this.localCommissioningTimer);
+      this.localCommissioningTimer = null;
+    }
+    const wasLocal = this.localCommissioningOpen;
+    this.localCommissioningOpen = false;
+    if (!this.serverNode) return;
+
+    this.logger.info('matter.node', `Closing active Matter commissioning window (reason=${reason})`, {
+      reason,
+      wasLocal,
+    });
+    const env = this.serverNode.env;
+    const commissioner = env.get(DeviceCommissioner);
+    this.suppressEndCallbackStateReset = true;
+    try {
+      await commissioner.endCommissioning();
+    } catch {
+      // Ignore if already closed
+    } finally {
+      this.suppressEndCallbackStateReset = false;
+    }
+    if (env.has(FailsafeContext)) {
+      try {
+        const failsafeContext = env.get(FailsafeContext);
+        if (failsafeContext) {
+          await failsafeContext.close();
+        }
+      } catch {
+        // Ignore if failsafe already closed
+      }
+    }
+  }
+
+  private async setAdminWindowStatus(status: AdministratorCommissioning.CommissioningWindowStatus): Promise<void> {
+    if (!this.serverNode || !this.running) return;
+    try {
+      await this.serverNode.act(async (agent) => {
+        agent.administratorCommissioning.state.windowStatus = status;
+        if (status === AdministratorCommissioning.CommissioningWindowStatus.WindowNotOpen) {
+          agent.administratorCommissioning.state.adminFabricIndex = null;
+          agent.administratorCommissioning.state.adminVendorId = null;
+        }
+      });
+    } catch (err) {
+      this.logger.debug(
+        'matter.node',
+        `Could not sync administratorCommissioning.windowStatus: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  public async closeCommissioningWindow(reason = 'manual'): Promise<{
+    closed: boolean;
+    windowStatus: string;
+  }> {
+    if (!this.serverNode || !this.running) {
+      throw new Error('Matter Bridge is not running');
+    }
+    const before = this.getCommissioningWindowStatus();
+    if (!this.isCommissioned()) {
+      return { closed: false, windowStatus: before };
+    }
+    const hasOpenWindow =
+      this.localCommissioningOpen ||
+      this.serverNode.state.administratorCommissioning.windowStatus !==
+        AdministratorCommissioning.CommissioningWindowStatus.WindowNotOpen;
+
+    if (!hasOpenWindow) {
+      return { closed: false, windowStatus: before };
+    }
+
+    await this.endLocalBasicWindowOnly(reason);
+    await this.setAdminWindowStatus(AdministratorCommissioning.CommissioningWindowStatus.WindowNotOpen);
+    this.emitStatus();
+    return { closed: true, windowStatus: this.getCommissioningWindowStatus() };
+  }
+
   public async openCommissioningWindow(timeoutSeconds = 300): Promise<{
     manualPairingCode: string;
     qrPairingCode: string;
@@ -6461,24 +6588,21 @@ export class FreeAtHomeMatterBridge extends EventEmitter {
         agent.commissioning.beginAdvertising();
       });
     } else {
+      // Close any existing local Basic OR remote Enhanced window cleanly before opening a new Basic window
+      if (
+        this.localCommissioningOpen ||
+        this.serverNode.state.administratorCommissioning.windowStatus !==
+          AdministratorCommissioning.CommissioningWindowStatus.WindowNotOpen
+      ) {
+        await this.closeCommissioningWindow('reopen-basic');
+      }
+
       this.logger.info(
         'matter.node',
-        `Opening Matter Multi-Admin Basic Commissioning Window for ${clampedTimeout}s via DeviceCommissioner...`,
+        `Opening Matter Multi-Admin Basic Commissioning Window for ${clampedTimeout}s...`,
         { timeoutSeconds: clampedTimeout },
       );
       const commissioner = this.serverNode.env.get(DeviceCommissioner);
-      if (this.localCommissioningTimer) {
-        clearTimeout(this.localCommissioningTimer);
-        this.localCommissioningTimer = null;
-      }
-      if (this.localCommissioningOpen) {
-        try {
-          await commissioner.endCommissioning();
-        } catch {
-          // Ignore if already closed
-        }
-        this.localCommissioningOpen = false;
-      }
       this.localCommissioningOpen = true;
       await commissioner.allowBasicCommissioning(() => {
         this.localCommissioningOpen = false;
@@ -6487,13 +6611,20 @@ export class FreeAtHomeMatterBridge extends EventEmitter {
           this.localCommissioningTimer = null;
         }
         this.logger.info('matter.node', 'Multi-Admin commissioning window closed');
-        this.emitStatus();
+        if (!this.suppressEndCallbackStateReset) {
+          void this.setAdminWindowStatus(AdministratorCommissioning.CommissioningWindowStatus.WindowNotOpen).finally(() =>
+            this.emitStatus(),
+          );
+        } else {
+          this.emitStatus();
+        }
       });
+      await this.setAdminWindowStatus(AdministratorCommissioning.CommissioningWindowStatus.BasicWindowOpen);
       this.localCommissioningTimer = setTimeout(() => {
         this.localCommissioningTimer = null;
         if (!this.localCommissioningOpen) return;
         this.logger.info('matter.node', 'Multi-Admin commissioning window timed out — closing');
-        commissioner.endCommissioning().catch(() => {});
+        void this.closeCommissioningWindow('timeout').catch(() => {});
       }, clampedTimeout * 1000);
     }
 
@@ -8440,7 +8571,15 @@ export class BridgeWebServer {
     if (method === 'POST' && pathname === '/api/matter/commission') {
       const body = await this.readJsonBody<{ timeoutSeconds?: number }>(req).catch(() => ({ timeoutSeconds: 300 }));
       const result = await this.matterBridge.openCommissioningWindow(body.timeoutSeconds ?? 300);
-      this.sendJson(res, 200, { ok: true, ...result });
+      this.broadcastSse('status', this.buildStatusPayload());
+      this.sendJson(res, 200, { ok: true, ...result, status: this.buildStatusPayload() });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/matter/commission/close') {
+      const result = await this.matterBridge.closeCommissioningWindow('manual-api');
+      this.broadcastSse('status', this.buildStatusPayload());
+      this.sendJson(res, 200, { ok: true, ...result, status: this.buildStatusPayload() });
       return;
     }
 
@@ -9284,6 +9423,9 @@ __FAH_MATTER_EOF_SRC_WEB_SERVER_TS__
               <div class="pairing-actions">
                 <button class="btn btn-primary" id="btn-open-window">
                   Open Multi-Admin Pairing Window (5 min)
+                </button>
+                <button class="btn btn-danger-outline hidden" id="btn-close-window" title="Close the currently active Basic or Enhanced Matter commissioning window">
+                  Close Window
                 </button>
                 <button class="btn btn-secondary" id="btn-reannounce-mdns" title="Re-broadcast operational _matter._tcp mDNS records (RFC 6762 TTL=255)">
                   Re-announce mDNS
@@ -12739,6 +12881,14 @@ function renderStatus(status) {
   const winChip = $('matter-window-chip');
   winChip.textContent = matter.commissioningWindowStatus;
   winChip.className = 'chip ' + (matter.commissioningWindowStatus.includes('Open') ? 'chip-online' : 'chip-warn');
+  const closeWinBtn = $('btn-close-window');
+  if (closeWinBtn) {
+    const canClose =
+      Boolean(matter.commissioned) &&
+      (matter.commissioningWindowStatus === 'BasicWindowOpen' ||
+        matter.commissioningWindowStatus === 'EnhancedWindowOpen');
+    closeWinBtn.classList.toggle('hidden', !canClose);
+  }
   $('matter-manual-code').textContent = formatManualCode(matter.manualPairingCode);
   $('matter-qr-code').textContent = matter.qrPairingCode || '—';
   $('matter-port').textContent = String(matter.port);
@@ -14350,10 +14500,21 @@ function initForms() {
         method: 'POST',
         body: JSON.stringify({ timeoutSeconds: 300 }),
       });
+      if (res.status) renderStatus(res.status);
       if (res.qrSvg) $('matter-qr-box').innerHTML = res.qrSvg;
       $('matter-manual-code').textContent = formatManualCode(res.manualPairingCode);
       $('matter-qr-code').textContent = res.qrPairingCode;
       toast('Matter commissioning window opened for 5 minutes!', 'ok');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  $('btn-close-window')?.addEventListener('click', async () => {
+    try {
+      const res = await api('/api/matter/commission/close', { method: 'POST' });
+      if (res.status) renderStatus(res.status);
+      toast(res.closed ? 'Matter commissioning window closed.' : 'No active multi-admin window to close.', 'info');
     } catch (err) {
       toast(err.message, 'err');
     }

@@ -677,7 +677,15 @@ export class BridgeWebServer {
     if (method === 'POST' && pathname === '/api/matter/commission') {
       const body = await this.readJsonBody<{ timeoutSeconds?: number }>(req).catch(() => ({ timeoutSeconds: 300 }));
       const result = await this.matterBridge.openCommissioningWindow(body.timeoutSeconds ?? 300);
-      this.sendJson(res, 200, { ok: true, ...result });
+      this.broadcastSse('status', this.buildStatusPayload());
+      this.sendJson(res, 200, { ok: true, ...result, status: this.buildStatusPayload() });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/matter/commission/close') {
+      const result = await this.matterBridge.closeCommissioningWindow('manual-api');
+      this.broadcastSse('status', this.buildStatusPayload());
+      this.sendJson(res, 200, { ok: true, ...result, status: this.buildStatusPayload() });
       return;
     }
 

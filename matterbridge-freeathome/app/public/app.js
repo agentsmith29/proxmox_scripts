@@ -209,6 +209,14 @@ function renderStatus(status) {
   const winChip = $('matter-window-chip');
   winChip.textContent = matter.commissioningWindowStatus;
   winChip.className = 'chip ' + (matter.commissioningWindowStatus.includes('Open') ? 'chip-online' : 'chip-warn');
+  const closeWinBtn = $('btn-close-window');
+  if (closeWinBtn) {
+    const canClose =
+      Boolean(matter.commissioned) &&
+      (matter.commissioningWindowStatus === 'BasicWindowOpen' ||
+        matter.commissioningWindowStatus === 'EnhancedWindowOpen');
+    closeWinBtn.classList.toggle('hidden', !canClose);
+  }
   $('matter-manual-code').textContent = formatManualCode(matter.manualPairingCode);
   $('matter-qr-code').textContent = matter.qrPairingCode || '—';
   $('matter-port').textContent = String(matter.port);
@@ -1820,10 +1828,21 @@ function initForms() {
         method: 'POST',
         body: JSON.stringify({ timeoutSeconds: 300 }),
       });
+      if (res.status) renderStatus(res.status);
       if (res.qrSvg) $('matter-qr-box').innerHTML = res.qrSvg;
       $('matter-manual-code').textContent = formatManualCode(res.manualPairingCode);
       $('matter-qr-code').textContent = res.qrPairingCode;
       toast('Matter commissioning window opened for 5 minutes!', 'ok');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  $('btn-close-window')?.addEventListener('click', async () => {
+    try {
+      const res = await api('/api/matter/commission/close', { method: 'POST' });
+      if (res.status) renderStatus(res.status);
+      toast(res.closed ? 'Matter commissioning window closed.' : 'No active multi-admin window to close.', 'info');
     } catch (err) {
       toast(err.message, 'err');
     }
