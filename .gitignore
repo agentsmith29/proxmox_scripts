@@ -17,3 +17,10 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+node_modules/
+dist/
+data/
+*.jsonl
+
+# Local personal blueprints / floorplan exports (keep out of public repo)
+matterbridge-freeathome/floorplans/
